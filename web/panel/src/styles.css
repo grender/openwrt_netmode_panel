@@ -445,6 +445,7 @@ button.row { cursor: pointer; }
    поэтому разметка вольна называть состояние своим именем. */
 .seg button[aria-pressed="true"],
 .seg button[aria-selected="true"] { background: #22282e; color: var(--fg); }
+.seg button[aria-pressed="true"].block { background: var(--bad); color: var(--bad-bg); }
 .seg button[aria-pressed="true"].accent,
 .seg button[aria-selected="true"].accent { background: var(--nikki); color: #fff; }
 .seg button:disabled { opacity: .45; }
@@ -791,6 +792,7 @@ button.row { cursor: pointer; }
 .chip .dir { font: 10px var(--mono); font-style: normal; color: var(--muted-2); }
 .chip .dir-tunnel { color: var(--link); }
 .chip .dir-exit, .orderlist .dir-exit { color: var(--nikki); }
+.chip .dir-reject, .orderlist .dir-reject { color: var(--bad); }
 
 /* Третья цель — группа-выход (ADR-0049) — списком внутри сегмента: та же
    высота и скругление, что у кнопок рядом, чтобы сегмент читался одним
@@ -881,6 +883,7 @@ button.row { cursor: pointer; }
 /* Стоит ВСЕГДА, даже пустая: так таблица под ней не прыгает в тот момент,
    когда адресат появляется. Новые не входят в общий порядок, пока владелец
    не согласится, — иначе строка переставляется под пальцем. */
+.w-udp { display: grid; gap: 8px; margin: 12px 0; }
 .w-fresh {
 	display: flex; align-items: center; gap: 10px; padding: 0 14px;
 	min-height: 46px; border-radius: var(--r);

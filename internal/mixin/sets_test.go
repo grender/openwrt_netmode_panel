@@ -80,6 +80,14 @@ func TestRenderGolden(t *testing.T) {
 			},
 			file: "mixin-rules-nosets.yaml",
 		},
+		{
+			name: "весь UDP устройства в выход, в блок и в туннель",
+			cfg: Config{Policy: PolicyDirect, Download: DownloadDirect,
+				Sets:  []Set{{Name: "youtube", Action: ActionTunnel}},
+				Rules: testUDPRules(),
+			},
+			file: "mixin-udp.yaml",
+		},
 	}
 
 	for _, tc := range cases {
@@ -141,6 +149,18 @@ func TestRenderEmptySetsHasNoProviders(t *testing.T) {
 }
 
 // testRules — по одному правилу каждого вида, включая IPv6.
+// testUDPRules — правила ADR-0053: весь UDP устройства в выход, в блок и в
+// туннель, исключение cidr→direct над ними и блок по домену.
+func testUDPRules() []Rule {
+	return []Rule{
+		{Kind: RuleCIDR, Value: "79.127.159.187/32", Action: ActionDirect, Comment: "ZeroTier root"},
+		{Kind: RuleUDP, Value: "192.168.9.237/32", Action: ActionExit, Group: "EXIT-KZ-DC", Comment: "WebRTC laptop"},
+		{Kind: RuleUDP, Value: "192.168.9.50/32", Action: ActionReject},
+		{Kind: RuleUDP, Value: "fd36:b875:de66::50/128", Action: ActionTunnel},
+		{Kind: RuleSuffix, Value: "x.com", Action: ActionReject},
+	}
+}
+
 func testRules() []Rule {
 	return []Rule{
 		{Kind: RuleSuffix, Value: "worldsimseries.com", Action: ActionTunnel, Comment: "Лига WSS: паддок"},
@@ -241,6 +261,8 @@ func TestParseRoundTrip(t *testing.T) {
 			Sets: []Set{{Name: "youtube", Action: ActionTunnel}, {Name: "telegram", IP: true, Action: ActionTunnel}}, Rules: testRules()}},
 		{"своё правило без наборов", Config{Policy: PolicyTunnel, Download: DownloadTunnel,
 			Rules: []Rule{{Kind: RuleSuffix, Value: "netbird.io", Action: ActionDirect}}}},
+		{"весь UDP устройства и блок", Config{Policy: PolicyDirect, Download: DownloadDirect,
+			Sets: []Set{{Name: "youtube", Action: ActionTunnel}}, Rules: testUDPRules()}},
 		// Комментарий со всеми знаками, которые что-то значат в строке
 		// состояния: пробел (разделитель полей), ; (правил), > (действия),
 		// | (комментария), # (комментарий YAML), плюс и процент (кодирование).
@@ -348,8 +370,14 @@ func TestParseCorrupt(t *testing.T) {
 		// Свои правила: строка состояния и тело обязаны сходиться и здесь.
 		{"неизвестный вид правила", []byte(head + stateMark + " policy=direct download=direct sets= rules=glob:x.com>tunnel\n" +
 			"nikki-rules:\n  - 'DOMAIN-SUFFIX,x.com,BYPASS'\n")},
-		{"неизвестное действие правила", []byte(head + stateMark + " policy=direct download=direct sets= rules=suffix:x.com>reject\n" +
+		{"неизвестное действие правила", []byte(head + stateMark + " policy=direct download=direct sets= rules=suffix:x.com>block\n" +
 			"nikki-rules:\n  - 'DOMAIN-SUFFIX,x.com,REJECT'\n")},
+		// ADR-0053: строка UDP-правила тоже считается — дописанная руками
+		// пропала бы при следующей записи молча.
+		{"UDP-строка в теле есть, правила в состоянии нет", []byte(head + stateMark + " policy=direct download=direct sets=\n" +
+			"nikki-rules:\n  - 'AND,((NETWORK,UDP),(SRC-IP-CIDR,192.168.9.237/32)),REJECT'\n  - 'MATCH,DIRECT'\n")},
+		{"UDP-правило с публичным источником", []byte(head + stateMark + " policy=direct download=direct sets= rules=udp:8.8.8.8/32>reject\n" +
+			"nikki-rules:\n  - 'AND,((NETWORK,UDP),(SRC-IP-CIDR,8.8.8.8/32)),REJECT'\n")},
 		{"недопустимое значение правила", []byte(head + stateMark + " policy=direct download=direct sets= rules=suffix:Bad.Com>tunnel\n" +
 			"nikki-rules:\n  - 'DOMAIN-SUFFIX,Bad.Com,BYPASS'\n")},
 		{"дубль правила", []byte(head + stateMark + " policy=direct download=direct sets= rules=suffix:x.com>tunnel;suffix:x.com>direct\n" +
@@ -486,8 +514,8 @@ func TestValidateRejectsEmptySetAction(t *testing.T) {
 		t.Errorf("получено %v, ожидался отказ про направление", err)
 	}
 	err = Validate(Config{Policy: PolicyDirect, Download: DownloadDirect, Sets: []Set{{Name: "youtube", Action: "reject"}}}, testCatalog(), nil)
-	if err == nil || !strings.Contains(err.Error(), "reject") {
-		t.Errorf("получено %v, ожидался отказ с названием направления", err)
+	if err == nil || !strings.Contains(err.Error(), "reject") || !strings.Contains(err.Error(), "своих правил") {
+		t.Errorf("получено %v, ожидался отказ: блокировка бывает только у своих правил", err)
 	}
 	// Старая политика в теле PUT — отказ с подсказкой новой формы.
 	err = Validate(Config{Policy: "only", Download: DownloadDirect}, testCatalog(), nil)
@@ -540,6 +568,8 @@ func TestFingerprintSensitive(t *testing.T) {
 		}}},
 		{"добавлено своё правило", Config{Policy: PolicyDirect, Download: DownloadDirect, Sets: base.Sets,
 			Rules: []Rule{rule}}},
+		{"добавлено UDP-правило", Config{Policy: PolicyDirect, Download: DownloadDirect, Sets: base.Sets,
+			Rules: []Rule{{Kind: RuleUDP, Value: "192.168.9.237/32", Action: ActionReject}}}},
 	}
 	for _, tc := range others {
 		if Fingerprint(tc.cfg) == Fingerprint(base) {
@@ -712,6 +742,19 @@ func TestValidateRules(t *testing.T) {
 			Rules: []Rule{{Kind: RuleSuffix, Value: "x.com", Action: ActionTunnel, Comment: strings.Repeat("ё", 80)}}}},
 		{"комментарий с пробелами внутри и знаками", Config{Policy: PolicyDirect, Download: DownloadDirect,
 			Rules: []Rule{{Kind: RuleCIDR, Value: "157.90.0.0/16", Action: ActionTunnel, Comment: "серверы WSS; Hetzner (выделенные) > туннель #1"}}}},
+		// ADR-0053: весь UDP устройства и блок.
+		{"UDP устройства в туннель", ok(RuleUDP, "192.168.9.237/32", ActionTunnel)},
+		{"UDP устройства в блок", ok(RuleUDP, "192.168.9.237/32", ActionReject)},
+		{"UDP подсети LAN", ok(RuleUDP, "192.168.9.0/24", ActionDirect)},
+		{"UDP с ULA-адреса", ok(RuleUDP, "fd36:b875:de66::50/128", ActionReject)},
+		{"UDP с link-local", ok(RuleUDP, "fe80::1/128", ActionReject)},
+		{"UDP устройства в выход", Config{Policy: PolicyDirect, Download: DownloadDirect,
+			Rules: []Rule{{Kind: RuleUDP, Value: "10.0.0.5/32", Action: ActionExit, Group: "EXIT-KZ-DC"}}}},
+		{"блок по домену", ok(RuleSuffix, "x.com", ActionReject)},
+		{"тот же адрес как cidr и как udp", Config{Policy: PolicyDirect, Download: DownloadDirect, Rules: []Rule{
+			{Kind: RuleCIDR, Value: "192.168.9.237/32", Action: ActionDirect},
+			{Kind: RuleUDP, Value: "192.168.9.237/32", Action: ActionReject},
+		}}},
 	}
 	for _, tc := range accept {
 		t.Run("принято: "+tc.name, func(t *testing.T) {
@@ -735,7 +778,13 @@ func TestValidateRules(t *testing.T) {
 	}{
 		{"пустое значение", ok(RuleSuffix, "", ActionTunnel), 1, nil},
 		{"неизвестный вид", ok("glob", "x.com", ActionTunnel), 1, []string{"glob"}},
-		{"неизвестное действие", ok(RuleSuffix, "x.com", "reject"), 1, []string{"reject"}},
+		{"неизвестное действие", ok(RuleSuffix, "x.com", "block"), 1, []string{"block"}},
+		{"UDP с публичного адреса", ok(RuleUDP, "8.8.8.8/32", ActionReject), 1, []string{"источник", "cidr"}},
+		{"UDP без маски", ok(RuleUDP, "192.168.9.237", ActionReject), 1, []string{"/"}},
+		{"UDP с битами хоста", ok(RuleUDP, "192.168.9.237/24", ActionReject), 1, []string{"192.168.9.0/24"}},
+		{"UDP с доменом", ok(RuleUDP, "laptop.lan", ActionReject), 1, nil},
+		{"блок с группой", Config{Policy: PolicyDirect, Download: DownloadDirect,
+			Rules: []Rule{{Kind: RuleUDP, Value: "10.0.0.5/32", Action: ActionReject, Group: "EXIT-KZ-DC"}}}, 1, []string{"EXIT-KZ-DC"}},
 		{"из профиля с правилами", Config{Policy: PolicyProfile, Download: DownloadDirect,
 			Rules: []Rule{{Kind: RuleSuffix, Value: "x.com", Action: ActionTunnel}}}, 1, []string{"profile"}},
 		{"больше потолка", Config{Policy: PolicyDirect, Download: DownloadDirect, Rules: many}, MaxRules + 1, []string{"64"}},

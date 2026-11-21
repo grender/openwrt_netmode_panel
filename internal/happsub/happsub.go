@@ -211,6 +211,8 @@ func smart(in Input, tun, hops []Hop) map[string]any {
 			return "direct"
 		case mixin.ActionExit:
 			return exitTarget(group)
+		case mixin.ActionReject:
+			return "block"
 		default:
 			return tunnel
 		}
@@ -225,6 +227,9 @@ func smart(in Input, tun, hops []Hop) map[string]any {
 			rules = append(rules, rule("domain", "full:"+r.Value, target(r.Action, r.Group)))
 		case mixin.RuleCIDR:
 			rules = append(rules, rule("ip", r.Value, target(r.Action, r.Group)))
+		case mixin.RuleUDP:
+			// Источник — устройство домашней сети (ADR-0053): у телефона
+			// за пределами LAN такого адреса нет, правило ему не о чем.
 		}
 	}
 	for _, s := range in.Rules.Sets {

@@ -323,8 +323,17 @@ export interface RulesetSet {
 	updated_at: string | null;
 }
 
-export type RuleKind = 'suffix' | 'domain' | 'cidr';
-export type RuleAction = SetAction;
+/** udp — весь UDP с устройства (ADR-0053): значение — подсеть источника. */
+export type RuleKind = 'suffix' | 'domain' | 'cidr' | 'udp';
+/** reject — отбросить; только у своих правил, у наборов его нет (ADR-0053). */
+export type RuleAction = SetAction | 'reject';
+
+/** Цель своего правила: как у набора, плюс reject. */
+export interface RuleTarget {
+	action: RuleAction;
+	/** Только при action === 'exit'. */
+	group?: string;
+}
 
 /**
  * Своё правило владельца: домен с поддоменами, точный хост или подсеть —

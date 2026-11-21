@@ -46,6 +46,9 @@ EXIT-DC = select [ EXIT-DC-DIRECT (прямо) | EXIT-DC-HOP (url-test над ц
   хвост `MATCH,DIRECT` — с домашнего IP. Теперь UDP доходит до ноды: UDP 443 и
   весь UDP `resi` она блокирует (браузер переходит на TCP), остальной UDP `dc`
   выходит с IP VPS.
+- **WebRTC через выход.** Правило «весь UDP с устройства» → `@EXIT-KZ-DC`
+  выпускает STUN и медиа с IP VPS; → `@EXIT-KZ-RESI` равносильно блоку, потому
+  что `resi` режет весь UDP ([ADR-0053](adr/0053-device-udp-rule.md)).
 
 ## 1. Экспорты нод на роутер
 

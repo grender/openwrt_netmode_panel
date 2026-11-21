@@ -842,6 +842,34 @@ func TestRulesetsPutRulesOnlyNoSets(t *testing.T) {
 	}
 }
 
+// TestRulesetsPutWritesDeviceUDPRule — ADR-0053: весь UDP устройства в блок
+// доходит до файла строкой AND и возвращается GET тем же видом и действием.
+func TestRulesetsPutWritesDeviceUDPRule(t *testing.T) {
+	s, _ := newServer(t)
+	addBypass(t, s)
+
+	rec := putRulesets(t, s, `{"policy":"direct","sets":[],"rules":[`+
+		`{"kind":"udp","value":"192.168.9.237/32","action":"reject","comment":"WebRTC"}]}`, rulesetsFP(t, s))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("код %d, ожидался 202; тело %s", rec.Code, rec.Body.String())
+	}
+	if state, msg := jobOutcome(t, s); state != job.Done {
+		t.Fatalf("джоб %s: %s", state, msg)
+	}
+	got, _ := mixinBytes(t, s)
+	if !strings.Contains(string(got), "  - 'AND,((NETWORK,UDP),(SRC-IP-CIDR,192.168.9.237/32)),REJECT'\n") {
+		t.Errorf("в файле нет UDP-правила:\n%s", got)
+	}
+	rules, _ := rulesetsGet(t, s)["rules"].([]any)
+	if len(rules) != 1 {
+		t.Fatalf("GET отдал правила %#v, ожидалось одно", rules)
+	}
+	r, _ := rules[0].(map[string]any)
+	if r["kind"] != "udp" || r["value"] != "192.168.9.237/32" || r["action"] != "reject" {
+		t.Errorf("правило %v, ожидалось udp 192.168.9.237/32 reject", r)
+	}
+}
+
 // TestRulesetsPutStaleWhenRulesChanged — отпечаток учитывает свои правила:
 // вкладка, не видевшая их, не должна их затереть.
 func TestRulesetsPutStaleWhenRulesChanged(t *testing.T) {
@@ -1116,10 +1144,16 @@ func TestRulesetsPutRefusesBeforeAnyWrite(t *testing.T) {
 		text:   []string{"glob"},
 	}, {
 		name:   "неизвестное действие правила",
-		body:   `{"policy":"direct","sets":[],"rules":[{"kind":"suffix","value":"x.com","action":"reject"}]}`,
+		body:   `{"policy":"direct","sets":[],"rules":[{"kind":"suffix","value":"x.com","action":"block"}]}`,
 		status: http.StatusBadRequest,
 		code:   "bad_rule",
-		text:   []string{"reject"},
+		text:   []string{"block"},
+	}, {
+		name:   "UDP-правило с публичным источником",
+		body:   `{"policy":"direct","sets":[],"rules":[{"kind":"udp","value":"8.8.8.8/32","action":"reject"}]}`,
+		status: http.StatusBadRequest,
+		code:   "bad_rule",
+		text:   []string{"источник"},
 	}, {
 		name:   "profile со своими правилами",
 		body:   `{"policy":"profile","sets":[],"rules":[{"kind":"suffix","value":"x.com","action":"tunnel"}]}`,

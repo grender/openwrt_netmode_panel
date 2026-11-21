@@ -4442,18 +4442,22 @@ components:
         Одно своё правило владельца: по чему сопоставлять и куда отправить.
         В `mixin.yaml` превращается в одну строку mihomo: `suffix` →
         `DOMAIN-SUFFIX`, `domain` → `DOMAIN`, `cidr` → `IP-CIDR` или
-        `IP-CIDR6` с `no-resolve`; `tunnel` → группа `tunnel_group`, `direct`
-        → `DIRECT`.
+        `IP-CIDR6` с `no-resolve`, `udp` → `AND,((NETWORK,UDP),(SRC-IP-CIDR,…))`
+        (ADR-0053); `tunnel` → группа `tunnel_group`, `direct` → `DIRECT`,
+        `reject` → `REJECT`.
       required: [kind, value, action]
       additionalProperties: false
       properties:
         kind:
           type: string
-          enum: [suffix, domain, cidr]
+          enum: [suffix, domain, cidr, udp]
           description: |
             `suffix` — домен и все поддомены (`worldsimseries.com` покрывает
             `paddock.worldsimseries.com`); `domain` — ровно этот хост; `cidr`
-            — подсеть, IPv4 или IPv6.
+            — подсеть назначения, IPv4 или IPv6; `udp` — весь UDP **с**
+            устройства (ADR-0053): значение — подсеть источника из локальной
+            сети (частная, ULA или link-local), обычно адрес устройства `/32`.
+            Ловит WebRTC (STUN, TURN, медиа к голым адресам), QUIC, игры.
         value:
           type: string
           description: |
@@ -4468,14 +4472,17 @@ components:
             проверку на дубль. Верхний регистр демон **отбивает**, а не
             приводит: молчаливая правка ввода — это правка, которой владелец
             не видел; панель приводит к строчным при вводе, на глазах.
-          examples: ["worldsimseries.com", "api.netbird.io", "100.64.0.0/10", "fd00::/8"]
+            У `udp` публичный адрес отбивается: источником с LAN он не
+            бывает, это адрес назначения, записанный не тем видом.
+          examples: ["worldsimseries.com", "api.netbird.io", "100.64.0.0/10", "fd00::/8", "192.168.9.237/32"]
         action:
           type: string
-          enum: [tunnel, direct, exit]
+          enum: [tunnel, direct, exit, reject]
           description: |
             `tunnel` — в группу `tunnel_group` (та же, что у наборов); `direct`
             — напрямую; `exit` — в группу профиля из поля `group`, по тем же
-            правилам, что у набора (ADR-0049). Группа берётся из действия, не из политики: «этот
+            правилам, что у набора (ADR-0049); `reject` — отбросить (`REJECT`),
+            только у своих правил, не у наборов (ADR-0053). Группа берётся из действия, не из политики: «этот
             домен напрямую» значит одно и то же при любом хвосте — и то же,
             что «напрямую» у набора.
         group:
