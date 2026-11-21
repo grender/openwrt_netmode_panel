@@ -50,6 +50,7 @@ import { subSummary } from './Subscription';
 import { Uplink } from './Uplink';
 import { Watch, watchSummary } from './Watch';
 import type { SubDraft } from './Subscription';
+import { ISP_REST_MS, mergePathTest, type PathLedger, type PathScope, touchesISP } from '../state/pathtest';
 import { Fails } from './Fails';
 
 const MODES: Mode[] = ['nikki', 'b4', 'off'];
@@ -133,7 +134,10 @@ export function App() {
 	const watch = useWatchPoll(route.screen === 'watch' || route.screen === 'fails');
 	// Замер звеньев живёт в памяти вкладки: он про «сейчас», и устаревший
 	// после F5 был бы хуже пустого.
-	const [pathTest, setPathTest] = useState<{ at: string; res: PathTestResponse } | null>(null);
+	const [pathTest, setPathTest] = useState<PathLedger | null>(null);
+	// Пауза ISP-прокси после пробы выхода за нодой (ADR-0054): только эта
+	// вкладка, демон её не знает.
+	const [ispRestUntil, setIspRestUntil] = useState(0);
 	const watchHosts = useSide<WatchHosts>('watchHosts');
 	// Скрытые провалы помнятся ПО СОБЫТИЮ, а не флагом «больше не показывать»:
 	// крестик значит «я прочитал это», а не «отключить сообщения».
@@ -685,10 +689,16 @@ export function App() {
 			async () => {},
 		);
 
-	const onPathTest = () =>
+	// Без scope — полная проверка; со scope — выборочная (ADR-0054).
+	const onPathTest = (scope: PathScope | null) =>
 		void lock.act('pathtest', async () => {
-			const res = await post<PathTestResponse>('nikkiPathtest', {}, BUDGET.PATHTEST);
-			setPathTest({ at: new Date().toISOString(), res });
+			const res = await post<PathTestResponse>('nikkiPathtest', scope ? { only: scope } : {}, BUDGET.PATHTEST);
+			if (touchesISP(scope)) setIspRestUntil(Date.now() + ISP_REST_MS);
+			setPathTest((prev) => mergePathTest(prev, res, new Date().toISOString()));
+			if (scope) {
+				const n = res.hops.length + res.nodes.reduce((a, x) => a + (x.direct ? 1 : 0) + x.chains.length + x.exits.length, 0);
+				lock.flash(t('fails.done', { n }), 'ok');
+			}
 		});
 
 	const onWatchStop = () =>
@@ -1123,6 +1133,7 @@ export function App() {
 						watch={watch.value}
 						test={pathTest}
 						onTest={onPathTest}
+						ispRestUntil={ispRestUntil}
 						lock={lock}
 						locked={locked}
 						t={t}

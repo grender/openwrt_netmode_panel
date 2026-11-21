@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -82,7 +84,8 @@ type ptResponse struct {
 			ptProbe
 		} `json:"exits"`
 	} `json:"nodes"`
-	ElapsedMS int `json:"elapsed_ms"`
+	ElapsedMS int  `json:"elapsed_ms"`
+	Partial   bool `json:"partial"`
 }
 
 func postPathTest(t *testing.T, s *Server) (ptResponse, string) {
@@ -240,5 +243,129 @@ func TestPathTestSkipsChainsThroughDeadHops(t *testing.T) {
 		if d == ptNode+"-dc"+exits.ChainSep+ptHop {
 			t.Errorf("цепочку через мёртвый хоп пробовали: %v", f.delayed)
 		}
+	}
+}
+
+// ── выборочная проверка (ADR-0054) ──
+
+func postPathOnly(t *testing.T, s *Server, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/api/nikki/pathtest", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+testToken)
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	return rec
+}
+
+func pathTestOnly(t *testing.T, s *Server, body string) ptResponse {
+	t.Helper()
+	rec := postPathOnly(t, s, body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("код %d: %s", rec.Code, rec.Body.String())
+	}
+	var got ptResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("разбор: %v", err)
+	}
+	return got
+}
+
+func delayedNames(f *fakeNikkiClient) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.delayed...)
+}
+
+// Тело «{}» — та же полная проверка, что без тела: так звала панель до ADR-0054.
+func TestPathTestEmptyObjectIsFull(t *testing.T) {
+	s, _ := pathTestServer(t)
+	got := pathTestOnly(t, s, `{}`)
+	if got.Partial || len(got.Hops) != 2 || len(got.Nodes) != 1 || len(got.Nodes[0].Exits) != 1 {
+		t.Fatalf("ответ = %+v", got)
+	}
+}
+
+func TestPathTestOnlyHop(t *testing.T) {
+	s, f := pathTestServer(t)
+	got := pathTestOnly(t, s, `{"only":{"hops":["`+ptHop+`"]}}`)
+	if !got.Partial || len(got.Hops) != 1 || got.Hops[0].State != "ok" || len(got.Nodes) != 0 {
+		t.Fatalf("ответ = %+v", got)
+	}
+	if d := delayedNames(f); len(d) != 1 || d[0] != ptHop {
+		t.Errorf("пробовали %v, ждали только хоп", d)
+	}
+}
+
+// Цепочка тянет за собой свой хоп; при мёртвом хопе её не пробуют.
+func TestPathTestOnlyChainNeedsHop(t *testing.T) {
+	s, f := pathTestServer(t)
+	body := `{"only":{"chains":[{"node":"` + ptNode + `","hop":"` + ptHop + `"}]}}`
+	got := pathTestOnly(t, s, body)
+	if len(got.Hops) != 1 || len(got.Nodes) != 1 || got.Nodes[0].Direct != nil || len(got.Nodes[0].Exits) != 0 {
+		t.Fatalf("ответ = %+v", got)
+	}
+	if c := got.Nodes[0].Chains; len(c) != 1 || c[0].State != "ok" {
+		t.Errorf("chains = %+v", c)
+	}
+
+	s, f = pathTestServer(t)
+	kill(f, ptHop)
+	got = pathTestOnly(t, s, body)
+	if c := got.Nodes[0].Chains; len(c) != 1 || c[0].State != "skipped" {
+		t.Errorf("chains при мёртвом хопе = %+v", c)
+	}
+	for _, d := range delayedNames(f) {
+		if strings.Contains(d, exits.ChainSep) {
+			t.Errorf("цепочку через мёртвый хоп пробовали: %v", d)
+		}
+	}
+}
+
+// Выход: прямой путь — зависимость, через ISP-прокси — ровно одно соединение;
+// при мёртвом прямом пути — через хоп повторителя, как в полной проверке.
+func TestPathTestOnlyExit(t *testing.T) {
+	body := `{"only":{"exits":[{"node":"` + ptNode + `","exit":"resi"}]}}`
+	s, f := pathTestServer(t)
+	got := pathTestOnly(t, s, body)
+	n := got.Nodes[0]
+	if n.Direct == nil || n.Direct.State != "ok" || len(n.Exits) != 1 || n.Exits[0].Via != "direct" {
+		t.Fatalf("node = %+v", n)
+	}
+	resi := 0
+	for _, d := range delayedNames(f) {
+		if strings.HasPrefix(d, ptNode+"-resi") {
+			resi++
+		}
+	}
+	if resi != 1 {
+		t.Errorf("проб через ISP-прокси %d, ждали одну: %v", resi, delayedNames(f))
+	}
+
+	s, f = pathTestServer(t)
+	kill(f, ptNode+"-dc")
+	got = pathTestOnly(t, s, body)
+	if e := got.Nodes[0].Exits[0]; e.Via != "hop" || e.Hop != ptHop || e.State != "ok" {
+		t.Errorf("exit при мёртвом прямом пути = %+v", e)
+	}
+}
+
+func TestPathTestOnlyRejectsUnknown(t *testing.T) {
+	cases := map[string]string{
+		"чужой хоп":         `{"only":{"hops":["🇦🇬💳Альфа"]}}`,
+		"чужая нода":        `{"only":{"direct":["nope"]}}`,
+		"цепочка мимо пула": `{"only":{"chains":[{"node":"` + ptNode + `","hop":"🇦🇬💳Альфа"}]}}`,
+		"нет такого выхода": `{"only":{"exits":[{"node":"` + ptNode + `","exit":"xx"}]}}`,
+		"выход dc":          `{"only":{"exits":[{"node":"` + ptNode + `","exit":"dc"}]}}`,
+	}
+	for name, body := range cases {
+		s, _ := pathTestServer(t)
+		rec := postPathOnly(t, s, body)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "bad_target") {
+			t.Errorf("%s: код %d: %s", name, rec.Code, rec.Body.String())
+		}
+	}
+	s, _ := pathTestServer(t)
+	if rec := postPathOnly(t, s, `{не json`); rec.Code != http.StatusBadRequest {
+		t.Errorf("битое тело: код %d", rec.Code)
 	}
 }

@@ -1,28 +1,37 @@
-import { useMemo } from 'preact/hooks';
-import type {
-	HopsResponse,
-	Mode,
-	NikkiExitsResponse,
-	PathTestResponse,
-	ProxiesResponse,
-	RulesetsResponse,
-	WatchState,
-	WatchTarget,
-} from '../api/types';
+import { useEffect, useMemo, useState } from 'preact/hooks';
+import type { HopsResponse, Mode, NikkiExitsResponse, ProxiesResponse, RulesetsResponse, WatchState } from '../api/types';
 import { fmtTime, type Key, type Lang, type T } from '../i18n';
 import type { Lock } from '../state/lock';
-import { buildRouteMap, type Col, type GEdge, type GNode, type Route, type RouteMap } from '../state/routemap';
+import { type PathLedger, type PathScope, touchesISP } from '../state/pathtest';
+import { buildRouteMap, type GEdge, type GNode, type HopRow, type Route, type RouteMap } from '../state/routemap';
 import type { Side } from '../state/side';
 import { Spin } from './bits';
+import { FailsGraph } from './FailsGraph';
+import {
+	labelOf,
+	namer,
+	pathEdges,
+	RouteBody,
+	routeProbes,
+	routeTitle,
+	routeVerdict,
+	type Sel,
+	Selection,
+	sameSel,
+	TestButton,
+	type Tester,
+} from './failsparts';
 
 /**
- * Экран «Детектор отказов» (ADR-0051): схема всех путей по хопам и место,
+ * Экран «Детектор отказов» (ADR-0051, ADR-0054): все пути по хопам и место,
  * где рвётся связь.
  *
- * Экран ничего не переключает. Данные — те же, что у главной и наблюдателя;
- * своё у него одно — замер звеньев по кнопке (POST /api/nikki/pathtest).
- * Кнопкой, а не сам по себе: проба выхода через ISP-прокси — новое
- * соединение, а прокси отказывает на частых соединениях.
+ * Два вида одной карты: «Дорожки» — маршрут на строку, без пересечений, и
+ * таблица хопов вместо сетки рёбер; «Схема» — прежний граф столбцами.
+ * Экран ничего не переключает. Своё у него одно — замер звеньев по кнопке
+ * (POST /api/nikki/pathtest), целиком или выборочно. Кнопкой, а не сам по
+ * себе: проба выхода через ISP-прокси — новое соединение, а прокси
+ * отказывает на частых соединениях; после неё — пауза ISP_REST_MS.
  */
 export interface FailsProps {
 	mode: Mode | 'unknown';
@@ -31,30 +40,54 @@ export interface FailsProps {
 	hops: Side<HopsResponse>;
 	proxies: Side<ProxiesResponse>;
 	watch: WatchState | undefined;
-	test: { at: string; res: PathTestResponse } | null;
-	onTest(): void;
+	test: PathLedger | null;
+	onTest(scope: PathScope | null): void;
+	/** До какого времени (мс) не пробовать через ISP-прокси. */
+	ispRestUntil: number;
 	lock: Lock;
 	locked: boolean;
 	t: T;
 	lang: Lang;
 }
 
-// ── геометрия схемы ──
-const COLS: Col[] = ['client', 'router', 'sub', 'node', 'exit', 'net'];
-const BW = 124;
-const BH = 40;
-const GAP_X = 36;
-const ROW = 54;
-const PAD = 12;
-const colX = (c: Col) => PAD + COLS.indexOf(c) * (BW + GAP_X);
-const WIDTH = PAD * 2 + COLS.length * BW + (COLS.length - 1) * GAP_X;
+type View = 'lanes' | 'graph';
+const VIEW_STORE = 'netmoded.fails.view';
 
-/** Обрезка подписи под ширину блока: SVG сам текст не переносит и не режет. */
-const clip = (s: string, n = 17) => ([...s].length > n ? `${[...s].slice(0, n - 1).join('')}…` : s);
+function loadView(): View {
+	try {
+		return localStorage.getItem(VIEW_STORE) === 'graph' ? 'graph' : 'lanes';
+	} catch {
+		// Приватный режим и прочие места, где localStorage кидает: вид — по умолчанию.
+		return 'lanes';
+	}
+}
+
+function saveView(v: View) {
+	try {
+		localStorage.setItem(VIEW_STORE, v);
+	} catch {
+		// Не запомнили — откроется вид по умолчанию, только и всего.
+	}
+}
+
+/** Таблица хопов длиннее — сворачивается до нужных строк. */
+const TABLE_FOLD = 8;
 
 export function Fails(p: FailsProps) {
 	const { t, lang } = p;
 	const session = p.watch?.active ? p.watch : null;
+	const [view, setView] = useState<View>(loadView);
+	const [sel, setSel] = useState<Sel>(null);
+	const [now, setNow] = useState(() => Date.now());
+
+	// Отсчёт паузы ISP-прокси: тикает, только пока она идёт.
+	useEffect(() => {
+		if (p.ispRestUntil <= now) return;
+		const id = setTimeout(() => setNow(Date.now()), Math.min(1000, p.ispRestUntil - now));
+		return () => clearTimeout(id);
+	}, [p.ispRestUntil, now]);
+	useEffect(() => setNow(Date.now()), [p.ispRestUntil]);
+
 	const map = useMemo(
 		() =>
 			buildRouteMap({
@@ -80,278 +113,347 @@ export function Fails(p: FailsProps) {
 	}
 
 	const busy = p.lock.on('pathtest');
-	const label = (n: GNode): { main: string; sub: string } => {
-		switch (n.role) {
-			case 'router':
-				return { main: t('fails.node.router'), sub: '' };
-			case 'net':
-				return { main: t('fails.node.net'), sub: '' };
-			case 'client':
-				return { main: n.label, sub: t('fails.node.client') };
-			case 'home':
-				return { main: t('fails.node.home'), sub: t('fails.node.home.sub') };
-			case 'isp':
-				return { main: t('fails.node.isp'), sub: n.label };
-			case 'vps':
-				return { main: t('fails.node.vps'), sub: n.label };
-			case 'subip':
-				return { main: t('fails.node.subip'), sub: n.label };
-			case 'node':
-				return { main: n.label, sub: t('fails.node.own') };
-			case 'hop+tunnel':
-				return { main: n.label, sub: t('fails.node.hoptunnel') };
-			case 'tunnel':
-				return { main: n.label, sub: t('fails.node.tunnel') };
-			default:
-				return { main: n.label, sub: t('fails.node.hop') };
-		}
+	const rest = Math.max(0, Math.ceil((p.ispRestUntil - now) / 1000));
+	const tester: Tester = {
+		busy,
+		run: p.onTest,
+		blocked: (scope) => (rest > 0 && touchesISP(scope) ? t('fails.rest', { sec: rest }) : null),
 	};
-	const nameOf = (id: string): string => {
-		const n = map.nodes.find((x) => x.id === id);
-		if (!n) return id;
-		const l = label(n);
-		return n.role === 'isp' || n.role === 'vps' || n.role === 'subip' ? `${l.main} (${l.sub})` : l.main;
+	const pick = (s: Sel) => setSel((cur) => (sameSel(cur, s) ? null : s));
+	const switchView = (v: View) => {
+		setView(v);
+		saveView(v);
 	};
 
 	const failsTotal = map.routes.reduce((a, r) => a + r.failed.length, 0);
+	const lastPart = p.test ? Object.values(p.test.stamps).reduce((a, s) => (s > a ? s : a), '') : '';
+	const allBlocked = tester.blocked(null);
 
 	return (
 		<div class="card full fails" data-part="fails">
 			<div class="f-bar">
-				<button type="button" class="mini" disabled={p.locked} aria-busy={busy} onClick={p.onTest}>
+				<button type="button" class="mini" disabled={p.locked || busy || !!allBlocked} aria-busy={busy} onClick={() => p.onTest(null)}>
 					{busy ? <Spin /> : null}
 					{t('fails.test')}
 				</button>
 				<span class="f-when">
 					{busy
 						? t('fails.testing')
-						: p.test
-							? t('fails.tested', { when: fmtTime(p.test.at, lang), sec: (p.test.res.elapsed_ms / 1000).toFixed(1) })
-							: t('fails.untested')}
+						: allBlocked
+							? allBlocked
+							: p.test?.fullAt
+								? t('fails.tested', { when: fmtTime(p.test.fullAt, lang), sec: (p.test.fullSec ?? 0).toFixed(1) })
+								: lastPart
+									? t('fails.tested.part', { when: fmtTime(lastPart, lang) })
+									: t('fails.untested')}
 				</span>
+				<div class="seg f-view">
+					{(['lanes', 'graph'] as View[]).map((v) => (
+						<button key={v} type="button" aria-pressed={view === v} onClick={() => switchView(v)}>
+							{t(`fails.view.${v}` as Key)}
+						</button>
+					))}
+				</div>
 			</div>
 
-			<Graph map={map} label={label} t={t} />
+			{view === 'lanes' ? (
+				<Lanes map={map} sel={sel} onSelect={pick} tester={tester} locked={p.locked} session={!!session} client={session?.ip ?? ''} t={t} />
+			) : (
+				<FailsGraph map={map} sel={sel} onSelect={pick} session={!!session} t={t} />
+			)}
 
-			<p class="f-legend">
-				<span class="f-key ok">{t('fails.legend.ok')}</span>
-				<span class="f-key fail">{t('fails.legend.fail')}</span>
-				<span class="f-key unknown">{t('fails.legend.unknown')}</span>
-				<span class="f-key used">{t('fails.legend.used')}</span>
-			</p>
+			<Selection sel={sel} map={map} ledger={p.test} tester={tester} locked={p.locked} onClose={() => setSel(null)} t={t} lang={lang} />
+
+			{view === 'lanes' ? <HopTable map={map} sel={sel} onSelect={pick} tester={tester} locked={p.locked} t={t} /> : null}
 
 			<p class="hint">
-				{session
-					? t('fails.dev.on', { ip: session.ip ?? '', n: failsTotal })
-					: t('fails.dev.off')}{' '}
+				{session ? t('fails.dev.on', { ip: session.ip ?? '', n: failsTotal }) : t('fails.dev.off')}{' '}
 				<a href="#watch">{t(session ? 'fails.dev.open' : 'fails.dev.pick')} ›</a>
 			</p>
-
-			<div class="f-routes">
-				{map.routes.map((r) => (
-					<RouteCard key={r.id} r={r} map={map} nameOf={nameOf} session={!!session} t={t} />
-				))}
-			</div>
 
 			<p class="hint">{t('fails.limits')}</p>
 		</div>
 	);
 }
 
-function Graph({ map, label, t }: { map: RouteMap; label: (n: GNode) => { main: string; sub: string }; t: T }) {
-	// Раскладка: столбец на роль, внутри столбца — по порядку, столбцы
-	// выровнены по середине самого высокого.
-	const byCol = new Map<Col, GNode[]>();
-	for (const c of COLS) byCol.set(c, []);
-	for (const n of map.nodes) byCol.get(n.col)?.push(n);
-	// Столбец серверов подписки прижат к верху и оставляет нижний ряд
-	// свободным, столбец выходов растянут: выход туннеля — в верхнем ряду,
-	// «домашний IP» — в нижнем. Так путь туннеля идёт по верхнему краю, а
-	// прямой — по нижнему, и ни один не пересекает чужие блоки.
-	const subs = byCol.get('sub') ?? [];
-	const exits = byCol.get('exit') ?? [];
-	const tallest = Math.max(3, subs.length + 1, exits.length, ...[...byCol.values()].map((a) => a.length));
-	const height = PAD * 2 + tallest * ROW - (ROW - BH);
-	const pos = new Map<string, { x: number; y: number }>();
-	const put = (n: GNode, row: number) => pos.set(n.id, { x: colX(n.col), y: PAD + row * ROW });
-	for (const [c, list] of byCol) {
-		if (c === 'sub') {
-			list.forEach((n, i) => put(n, i));
-		} else if (c === 'exit') {
-			const top = list.filter((n) => n.role === 'subip');
-			const bottom = list.filter((n) => n.role === 'home');
-			const mid = list.filter((n) => n.role !== 'subip' && n.role !== 'home');
-			top.forEach((n) => put(n, 0));
-			bottom.forEach((n) => put(n, tallest - 1));
-			const free = tallest - top.length - bottom.length;
-			mid.forEach((n, i) => put(n, top.length + (free - mid.length) / 2 + i));
-		} else {
-			list.forEach((n, i) => put(n, (tallest - list.length) / 2 + i));
-		}
-	}
-	// Блок «красный», когда до него не дошли ни одним путём, а пробовали.
-	const inbound = new Map<string, GEdge[]>();
-	for (const e of map.edges) inbound.set(e.to, [...(inbound.get(e.to) ?? []), e]);
-	const dead = (id: string) => {
-		const es = inbound.get(id) ?? [];
-		return es.length > 0 && es.some((e) => e.state === 'fail') && !es.some((e) => e.state === 'ok');
-	};
+// ── «Дорожки» ──
+//
+// Сетка одна на все дорожки: подпись | шина роутера | звено | хоп | звено |
+// нода | звено | выход | звено | шина интернета | ▶. Станция стоит в столбце
+// своей роли, звено занимает столбцы между станциями — у маршрута без хопа
+// оно просто проходит пустую клетку. Строки идут без зазора, и шины роутера
+// и интернета складываются в сплошные вертикали.
+const STATION: Record<string, number> = { router: 2, sub: 4, node: 6, exit: 8, net: 10 };
 
+function Lanes({
+	map,
+	sel,
+	onSelect,
+	tester,
+	locked,
+	session,
+	client,
+	t,
+}: {
+	map: RouteMap;
+	sel: Sel;
+	onSelect(s: Sel): void;
+	tester: Tester;
+	locked: boolean;
+	session: boolean;
+	client: string;
+	t: T;
+}) {
+	// Раскрытая дорожка: явный выбор владельца, иначе — та, где отказ.
+	const [open, setOpen] = useState<Record<string, boolean>>({});
 	return (
-		<div class="f-scroll">
-			<svg
-				class="f-graph"
-				viewBox={`0 0 ${WIDTH} ${height}`}
-				width={WIDTH}
-				height={height}
-				role="img"
-				aria-label={t('fails.graph.aria')}
-			>
-				{map.edges.map((e) => {
-					const a = pos.get(e.from);
-					const b = pos.get(e.to);
-					if (!a || !b) return null;
-					const x1 = a.x + BW;
-					const y1 = a.y + BH / 2;
-					const x2 = b.x;
-					const y2 = b.y + BH / 2;
-					const dx = (x2 - x1) / 2;
-					return (
-						<g key={e.id} class={`f-edge ${e.state}${e.used ? ' used' : ''}`}>
-							<path d={`M${x1},${y1} C${x1 + dx},${y1} ${x2 - dx},${y2} ${x2},${y2}`}>
-								<title>
-									{t(`fails.state.${e.state}` as Key)}
-									{e.ms != null ? ` · ${e.ms} ${t('fails.ms')}` : ''}
-								</title>
-							</path>
-							{e.fails > 0 ? (
-								<g class="f-badge" transform={`translate(${(x1 + x2) / 2},${(y1 + y2) / 2})`}>
-									<circle r="10" />
-									<text text-anchor="middle" dy="3.5">
-										{e.fails > 99 ? '99+' : e.fails}
-									</text>
-								</g>
-							) : null}
-						</g>
-					);
-				})}
-				{map.nodes.map((n) => {
-					const at = pos.get(n.id);
-					if (!at) return null;
-					const l = label(n);
-					return (
-						<g key={n.id} class={`f-node ${n.role.replace('+', '-')}${dead(n.id) ? ' dead' : ''}`} transform={`translate(${at.x},${at.y})`}>
-							<title>{l.sub ? `${l.main} · ${l.sub}` : l.main}</title>
-							<rect width={BW} height={BH} rx="7" />
-							<text class="f-main" x={BW / 2} y={l.sub ? 16 : 24} text-anchor="middle">
-								{clip(l.main)}
-							</text>
-							{l.sub ? (
-								<text class="f-sub" x={BW / 2} y={31} text-anchor="middle">
-									{clip(l.sub, 21)}
-								</text>
-							) : null}
-						</g>
-					);
-				})}
-			</svg>
+		<div class="l-board" role="list">
+			<div class="l-lane l-head" aria-hidden="true">
+				<span class="l-hrouter">{client ? `${client} → ` : ''}{t('fails.lanes.router')}</span>
+				<span class="l-hcol" style={{ gridColumn: '4 / 5' }}>{t('fails.lanes.col.hop')}</span>
+				<span class="l-hcol" style={{ gridColumn: '6 / 7' }}>{t('fails.lanes.col.node')}</span>
+				<span class="l-hcol" style={{ gridColumn: '8 / 9' }}>{t('fails.lanes.col.exit')}</span>
+				<span class="l-hnet">{t('fails.lanes.net')}</span>
+			</div>
+			{map.routes.map((r) => {
+				const auto = r.failed.length > 0 || !!r.broken;
+				const isOpen = open[r.id] ?? auto;
+				return (
+					<Lane
+						key={r.id}
+						r={r}
+						map={map}
+						sel={sel}
+						onSelect={onSelect}
+						open={isOpen}
+						onToggle={() => {
+							setOpen({ ...open, [r.id]: !isOpen });
+							onSelect({ kind: 'route', id: r.id });
+						}}
+						tester={tester}
+						locked={locked}
+						session={session}
+						t={t}
+					/>
+				);
+			})}
 		</div>
 	);
 }
 
-function RouteCard({
+function Lane({
 	r,
 	map,
-	nameOf,
+	sel,
+	onSelect,
+	open,
+	onToggle,
+	tester,
+	locked,
 	session,
 	t,
 }: {
 	r: Route;
 	map: RouteMap;
-	nameOf: (id: string) => string;
+	sel: Sel;
+	onSelect(s: Sel): void;
+	open: boolean;
+	onToggle(): void;
+	tester: Tester;
+	locked: boolean;
 	session: boolean;
 	t: T;
 }) {
-	const title =
-		r.kind === 'exit'
-			? r.group
-			: r.kind === 'tunnel'
-				? t('fails.route.tunnel', { group: r.group })
-				: r.kind === 'direct'
-					? t('fails.route.direct')
-					: t('fails.route.other');
-	const edges = r.path.map((id) => map.edges.find((e) => e.id === id)).filter((e): e is GEdge => !!e);
-	const rules = [...r.rules.slice(0, 8), ...(r.rules.length > 8 ? [`+${r.rules.length - 8}`] : [])];
-
-	let verdict: { text: string; cls: string };
-	if (r.closed) verdict = { text: t('fails.route.closed'), cls: 'warn' };
-	else if (r.broken) {
-		const e = edges.find((x) => x.id === r.broken);
-		verdict = { text: t('fails.route.broken', { from: e ? nameOf(e.from) : '', to: e ? nameOf(e.to) : '' }), cls: 'bad' };
-	} else if (edges.length === 0) verdict = { text: t('fails.route.nopath'), cls: '' };
-	else if (r.kind === 'direct') verdict = { text: t('fails.route.home'), cls: '' };
-	else if (edges.every((e) => e.state === 'ok')) verdict = { text: t('fails.route.fine'), cls: 'ok' };
-	else verdict = { text: t('fails.route.unknown'), cls: '' };
-
-	// Отказы есть, а красного звена нет: что это значит, зависит от того,
-	// проверялся ли путь вообще.
-	let why: Key | null = null;
-	if (r.failed.length > 0 && !r.broken && !r.closed) {
-		if (r.kind === 'direct') why = 'fails.req.direct';
-		else if (edges.length > 0 && edges.every((e) => e.state === 'ok')) why = 'fails.req.site';
-		else why = 'fails.req.nolink';
-	}
+	const nameOf = namer(map, t);
+	const edges = pathEdges(r, map);
+	const verdict = routeVerdict(r, map, nameOf, t);
+	const refs = routeProbes(r, map);
+	const nodeOf = (id: string) => map.nodes.find((n) => n.id === id);
+	const colOf = (id: string): number => {
+		const n = nodeOf(id);
+		return n ? (STATION[n.col] ?? 2) : 2;
+	};
+	const showPath = !r.closed && edges.length > 0;
 
 	return (
-		<div class={`f-route${r.failed.length > 0 || r.broken ? ' bad' : ''}`} data-route={r.id}>
-			<div class="f-rhead">
-				<span class="f-rname">{title}</span>
-				<span class={`f-verdict ${verdict.cls}`}>{verdict.text}</span>
-			</div>
-			{edges.length > 0 ? (
-				<div class="f-path">
-					<span>{edges[0] ? nameOf(edges[0].from) : ''}</span>
-					{edges.map((e) => (
-						<span key={e.id} class="f-seg">
-							<i class={`f-link ${e.state}`} title={t(`fails.state.${e.state}` as Key)} aria-label={t(`fails.state.${e.state}` as Key)} />
-							<span>{nameOf(e.to)}</span>
-						</span>
-					))}
+		<div class={`l-lane${r.failed.length > 0 || r.broken ? ' bad' : ''}${sameSel(sel, { kind: 'route', id: r.id }) ? ' sel' : ''}`} role="listitem" data-route={r.id}>
+			<button type="button" class="l-label" aria-expanded={open} onClick={onToggle}>
+				<span class="l-name">{routeTitle(r, t)}</span>
+				{showPath ? <span class={`l-verdict f-verdict ${verdict.cls}`}>{verdict.text}</span> : null}
+			</button>
+			<span class="l-bar l-rbar" style={{ gridRow: open ? '1 / span 2' : undefined }} />
+			<span class="l-end">{t('fails.lanes.router')}</span>
+			{showPath ? (
+				edges.map((e) => {
+					const a = colOf(e.from);
+					const b = colOf(e.to);
+					const to = nodeOf(e.to);
+					// Роутер → своя нода без хопа: столбец хопа пуст, и голая
+					// линия через него читалась как «связи нет». Подписываем.
+					const bypass = a === STATION.router && to?.col === 'node';
+					return [
+						<Segment key={e.id} e={e} from={a} to={b} sel={sel} onSelect={onSelect} t={t} />,
+						bypass ? (
+							<span key={`${e.id}:via`} class={`l-via ${e.state}`} style={{ gridColumn: '4 / 5' }}>
+								{t('fails.lanes.nohop')}
+							</span>
+						) : null,
+						to && to.col !== 'net' ? <Station key={to.id} n={to} col={b} sel={sel} onSelect={onSelect} t={t} /> : null,
+					];
+				})
+			) : (
+				<span class="l-note" style={{ gridColumn: '3 / 10' }}>
+					{verdict.text}
+				</span>
+			)}
+			<span class="l-end">{t('fails.lanes.net')}</span>
+			<span class="l-bar l-nbar" style={{ gridRow: open ? '1 / span 2' : undefined }} />
+			<span class="l-go">
+				{refs.length > 0 ? (
+					<TestButton refs={refs} label={t('fails.sel.route')} text="▶" tester={tester} locked={locked} cls="mini l-play" />
+				) : null}
+			</span>
+			{open ? (
+				<div class="l-details">
+					<RouteBody r={r} map={map} session={session} t={t} />
+					{r.rules.length === 0 && !r.tail && !session ? <span class="hint">{t('fails.lanes.empty')}</span> : null}
 				</div>
-			) : null}
-			{rules.length > 0 || r.tail ? (
-				<div class="f-rules">
-					{rules.map((x) => (
-						<code key={x}>{x}</code>
-					))}
-					{r.tail ? <code class="tail">{t('fails.route.tail')}</code> : null}
-				</div>
-			) : null}
-			{session ? (
-				<div class="f-req">
-					{t('fails.req', { ok: r.ok.length, bad: r.failed.length })}
-					{why ? <span class="f-why"> · {t(why)}</span> : null}
-				</div>
-			) : null}
-			{r.failed.length > 0 ? (
-				<ul class="f-fails">
-					{r.failed.slice(0, 12).map((x) => (
-						<FailRow key={x.key} x={x} t={t} />
-					))}
-					{r.failed.length > 12 ? <li class="more">{t('fails.req.more', { n: r.failed.length - 12 })}</li> : null}
-				</ul>
 			) : null}
 		</div>
 	);
 }
 
-function FailRow({ x, t }: { x: WatchTarget; t: T }) {
+function Segment({ e, from, to, sel, onSelect, t }: { e: GEdge; from: number; to: number; sel: Sel; onSelect(s: Sel): void; t: T }) {
+	const on = sameSel(sel, { kind: 'edge', id: e.id });
+	const state = t(`fails.state.${e.state}` as Key);
 	return (
-		<li>
-			<span class="f-host">{x.name}</span>
-			<span class="f-net">{x.net}</span>
-			<span class="f-cnt">{x.dial_errors > 0 ? t('fails.req.dials', { n: x.dial_errors }) : t(`fails.verdict.${x.verdict}` as Key)}</span>
-			{x.last_error ? <span class="f-err">{x.last_error}</span> : null}
-		</li>
+		<button
+			type="button"
+			class={`l-seg ${e.state}${on ? ' sel' : ''}`}
+			style={{ gridColumn: `${from + 1} / ${to}` }}
+			title={e.ms != null ? `${state} · ${e.ms} ${t('fails.ms')}` : state}
+			aria-label={state}
+			onClick={() => onSelect({ kind: 'edge', id: e.id })}
+		>
+			<span class="l-line" />
+			{e.ms != null ? <span class="l-ms">{e.ms}</span> : null}
+			{e.fails > 0 ? <span class="l-badge">{e.fails > 99 ? '99+' : e.fails}</span> : null}
+		</button>
+	);
+}
+
+function Station({ n, col, sel, onSelect, t }: { n: GNode; col: number; sel: Sel; onSelect(s: Sel): void; t: T }) {
+	const l = labelOf(n, t);
+	const on = sameSel(sel, { kind: 'node', id: n.id });
+	return (
+		<button
+			type="button"
+			class={`l-st ${n.role.replace('+', '-')}${on ? ' sel' : ''}`}
+			style={{ gridColumn: `${col} / ${col + 1}` }}
+			title={l.sub ? `${l.main} · ${l.sub}` : l.main}
+			onClick={() => onSelect({ kind: 'node', id: n.id })}
+		>
+			<span class="l-main">{l.main}</span>
+			{l.sub ? <span class="l-sub">{l.sub}</span> : null}
+		</button>
+	);
+}
+
+// ── таблица хопов ──
+
+function HopTable({
+	map,
+	sel,
+	onSelect,
+	tester,
+	locked,
+	t,
+}: {
+	map: RouteMap;
+	sel: Sel;
+	onSelect(s: Sel): void;
+	tester: Tester;
+	locked: boolean;
+	t: T;
+}) {
+	const [all, setAll] = useState(false);
+	const { nodes, rows } = map.hopTable;
+	if (rows.length === 0) return null;
+	const picked = (r: HopRow) =>
+		sameSel(sel, { kind: 'row', id: r.id }) || [r.up, ...r.cells].some((e) => e && sameSel(sel, { kind: 'edge', id: e.id }));
+	const fold = rows.length > TABLE_FOLD && !all;
+	const shown = fold ? rows.filter((r) => r.kind === 'direct' || r.used || r.failed || picked(r)) : rows;
+	const hidden = rows.length - shown.length;
+
+	const cell = (e: GEdge | null, key: string) =>
+		e ? (
+			<td key={key}>
+				<button
+					type="button"
+					class={`f-cell ${e.state}${sameSel(sel, { kind: 'edge', id: e.id }) ? ' sel' : ''}`}
+					title={t(`fails.state.${e.state}` as Key)}
+					onClick={() => onSelect({ kind: 'edge', id: e.id })}
+				>
+					<i class="f-dot" />
+					{e.ms != null ? `${e.ms} ${t('fails.ms')}` : '—'}
+				</button>
+			</td>
+		) : (
+			<td key={key} class="na">
+				·
+			</td>
+		);
+
+	return (
+		<div class="f-hops">
+			<h3 class="f-htitle">{t('fails.table.title', { n: rows.filter((r) => r.kind === 'hop').length })}</h3>
+			<div class="f-tscroll">
+				<table class="f-table">
+					<thead>
+						<tr>
+							<th />
+							<th>{t('fails.table.up')}</th>
+							{nodes.map((n) => (
+								<th key={n}>
+									{t('fails.table.to')} {n}
+								</th>
+							))}
+							<th />
+						</tr>
+					</thead>
+					<tbody>
+						{shown.map((r) => (
+							<tr key={r.id} class={`${r.used ? 'used' : ''}${r.failed ? ' bad' : ''}${sameSel(sel, { kind: 'row', id: r.id }) ? ' sel' : ''}`}>
+								<th scope="row">
+									<button type="button" class="f-rowname" onClick={() => onSelect({ kind: 'row', id: r.id })}>
+										{r.kind === 'direct' ? t('fails.table.direct') : r.name}
+										{r.kind === 'tunnel' ? <span class="f-rowtag">{t('fails.node.tunnel')}</span> : null}
+									</button>
+								</th>
+								{r.up ? cell(r.up, 'up') : <td class="na">·</td>}
+								{r.cells.map((e, i) => cell(e, `c${i}`))}
+								<td>
+									{r.probes.length > 0 ? (
+										<TestButton
+											refs={r.probes}
+											label={t(r.kind === 'direct' ? 'fails.sel.node' : 'fails.sel.row')}
+											text="▶"
+											tester={tester}
+											locked={locked}
+											cls="mini l-play"
+										/>
+									) : null}
+								</td>
+							</tr>
+						))}
+					</tbody>
+				</table>
+			</div>
+			{rows.length > TABLE_FOLD ? (
+				<button type="button" class="linkbtn f-fold" onClick={() => setAll(!all)}>
+					{fold ? t('fails.table.all', { n: rows.length, hidden }) : t('fails.table.less')}
+				</button>
+			) : null}
+		</div>
 	);
 }

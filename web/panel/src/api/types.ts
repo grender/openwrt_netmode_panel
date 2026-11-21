@@ -644,4 +644,6 @@ export interface PathTestResponse {
 		exits: (PathProbe & { exit: string; via: 'direct' | 'hop'; hop?: string })[];
 	}[];
 	elapsed_ms: number;
+	/** Выборочная проверка (ADR-0054): в ответе только пробованное. */
+	partial?: boolean;
 }
