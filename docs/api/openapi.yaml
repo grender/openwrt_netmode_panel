@@ -990,12 +990,35 @@ paths:
         проб одновременно. Не успевшие и цепочки через мёртвый хоп — `skipped`. Ответ `200` и при сплошных отказах: это результат проверки.
         Проба идёт по TCP к одному адресу: UDP и конкретный домен она не
         проверяет.
+
+        **Выборочно** (ADR-0054): тело `{"only": …}` — пробуется только
+        перечисленное. Зависимости демон добавляет сам: цепочка тянет свой
+        хоп (через мёртвый — `skipped`), выход — прямой путь до ноды, а при
+        повторителе — его хоп и цепочку через него, чтобы путь для пробы
+        выхода выбирался так же, как в полной проверке. Через ISP-прокси —
+        ровно одно соединение на выбранный выход. В ответе — только
+        пробованное и `partial: true`. Без тела, `{}` или без `only` —
+        полная проверка.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/PathTestRequest" }
       responses:
         "200":
           description: Проверено. Исход каждого звена — в теле.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/PathTestResponse" }
+        "400":
+          description: |
+            `bad_request` — тело не разбирается. `bad_target` — в выборе
+            хоп не из пула и не под туннелем, незнакомая нода или выход,
+            цепочка к ноде без `dc` или выход `dc` (он проверяется как
+            `direct`); текст называет, что именно.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "502": { $ref: "#/components/responses/NikkiError" }
         "503": { $ref: "#/components/responses/NikkiUnavailable" }
@@ -4154,12 +4177,47 @@ components:
             движка нет (пул выключен, провайдер не перечитан); `skipped` — не
             успели за бюджет, про звено ничего не известно.
         delay_ms: { type: [integer, "null"], description: "Заполнен только при `ok`." }
+    PathTestRequest:
+      type: object
+      description: Тело `POST /api/nikki/pathtest` для выборочной проверки (ADR-0054).
+      additionalProperties: false
+      properties:
+        only:
+          type: object
+          additionalProperties: false
+          properties:
+            hops: { type: array, items: { type: string }, description: "Роутер → сервер подписки: хоп пула или узел туннеля." }
+            direct: { type: array, items: { type: string }, description: "Роутер → нода напрямую (проба `<нода>-dc`)." }
+            chains:
+              type: array
+              description: Хоп → нода.
+              items:
+                type: object
+                required: [node, hop]
+                additionalProperties: false
+                properties:
+                  node: { type: string }
+                  hop: { type: string }
+            exits:
+              type: array
+              description: Нода → выход за ней (кроме `dc`).
+              items:
+                type: object
+                required: [node, exit]
+                additionalProperties: false
+                properties:
+                  node: { type: string }
+                  exit: { type: string, examples: ["resi"] }
     PathTestResponse:
       type: object
-      description: Тело `POST /api/nikki/pathtest`. Секретов нод в нём нет.
+      description: |
+        Тело `POST /api/nikki/pathtest`. Секретов нод в нём нет. При
+        выборочной проверке — только пробованное: ноды, хопа или цепочки
+        нет в ответе — её не трогали.
       required: [hops, nodes, elapsed_ms]
       additionalProperties: false
       properties:
+        partial: { type: boolean, description: "Проверка выборочная (`only`). У полной поля нет." }
         hops:
           type: array
           description: Серверы подписки, активные сейчас — хопы пула и узел, через который идёт туннель.
@@ -4442,18 +4500,22 @@ components:
         Одно своё правило владельца: по чему сопоставлять и куда отправить.
         В `mixin.yaml` превращается в одну строку mihomo: `suffix` →
         `DOMAIN-SUFFIX`, `domain` → `DOMAIN`, `cidr` → `IP-CIDR` или
-        `IP-CIDR6` с `no-resolve`; `tunnel` → группа `tunnel_group`, `direct`
-        → `DIRECT`.
+        `IP-CIDR6` с `no-resolve`, `udp` → `AND,((NETWORK,UDP),(SRC-IP-CIDR,…))`
+        (ADR-0053); `tunnel` → группа `tunnel_group`, `direct` → `DIRECT`,
+        `reject` → `REJECT`.
       required: [kind, value, action]
       additionalProperties: false
       properties:
         kind:
           type: string
-          enum: [suffix, domain, cidr]
+          enum: [suffix, domain, cidr, udp]
           description: |
             `suffix` — домен и все поддомены (`worldsimseries.com` покрывает
             `paddock.worldsimseries.com`); `domain` — ровно этот хост; `cidr`
-            — подсеть, IPv4 или IPv6.
+            — подсеть назначения, IPv4 или IPv6; `udp` — весь UDP **с**
+            устройства (ADR-0053): значение — подсеть источника из локальной
+            сети (частная, ULA или link-local), обычно адрес устройства `/32`.
+            Ловит WebRTC (STUN, TURN, медиа к голым адресам), QUIC, игры.
         value:
           type: string
           description: |
@@ -4468,14 +4530,17 @@ components:
             проверку на дубль. Верхний регистр демон **отбивает**, а не
             приводит: молчаливая правка ввода — это правка, которой владелец
             не видел; панель приводит к строчным при вводе, на глазах.
-          examples: ["worldsimseries.com", "api.netbird.io", "100.64.0.0/10", "fd00::/8"]
+            У `udp` публичный адрес отбивается: источником с LAN он не
+            бывает, это адрес назначения, записанный не тем видом.
+          examples: ["worldsimseries.com", "api.netbird.io", "100.64.0.0/10", "fd00::/8", "192.168.9.237/32"]
         action:
           type: string
-          enum: [tunnel, direct, exit]
+          enum: [tunnel, direct, exit, reject]
           description: |
             `tunnel` — в группу `tunnel_group` (та же, что у наборов); `direct`
             — напрямую; `exit` — в группу профиля из поля `group`, по тем же
-            правилам, что у набора (ADR-0049). Группа берётся из действия, не из политики: «этот
+            правилам, что у набора (ADR-0049); `reject` — отбросить (`REJECT`),
+            только у своих правил, не у наборов (ADR-0053). Группа берётся из действия, не из политики: «этот
             домен напрямую» значит одно и то же при любом хвосте — и то же,
             что «напрямую» у набора.
         group:

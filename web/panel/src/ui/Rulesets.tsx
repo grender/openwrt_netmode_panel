@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'preact/hooks';
 import type {
 	CustomRule,
+	RuleAction,
 	RuleKind,
+	RuleTarget,
 	RulesDraft,
 	RulesetsCatalog,
 	RulesetsResponse,
@@ -26,20 +28,25 @@ export const MAX_RULES = 64;
 /** Потолок комментария в знаках — как у демона (rulesets.MaxCommentRunes). */
 export const MAX_COMMENT = 80;
 
-const KINDS: RuleKind[] = ['suffix', 'domain', 'cidr'];
-/** Кнопки сегмента. Третья цель — exit — выбирается списком групп рядом. */
+const KINDS: RuleKind[] = ['suffix', 'domain', 'cidr', 'udp'];
+/** Кнопки сегмента. Цель exit выбирается списком групп рядом. */
 const ACTIONS: SetAction[] = ['tunnel', 'direct'];
+/** Кнопки сегмента у своего правила: у него есть ещё «Блок» (ADR-0053). */
+const RULE_ACTIONS: RuleAction[] = ['tunnel', 'direct', 'reject'];
 
 /** Цель одной строкой: «tunnel», «direct», «@EXIT-RESI» — как в файле. */
-const targetTok = (x: Target) => (x.action === 'exit' ? `@${x.group ?? ''}` : x.action);
+const targetTok = (x: RuleTarget) => (x.action === 'exit' ? `@${x.group ?? ''}` : x.action);
 
 /** Цель для сравнения и записи: группа есть только у exit. */
-export function targetOf(x: Target): Target {
-	return x.action === 'exit' ? { action: 'exit', group: x.group ?? '' } : { action: x.action };
+export function targetOf<X extends RuleTarget>(x: X): Pick<X, 'action' | 'group'> {
+	return (x.action === 'exit' ? { action: 'exit', group: x.group ?? '' } : { action: x.action }) as Pick<
+		X,
+		'action' | 'group'
+	>;
 }
 
 /** Подпись цели в чипе: «→ туннель», «→ напрямую», «→ EXIT-RESI». */
-export function targetLabel(x: Target, t: T): string {
+export function targetLabel(x: RuleTarget, t: T): string {
 	return x.action === 'exit' ? `→ ${x.group ?? ''}` : t(`rules.dir.${x.action}` as Key);
 }
 
@@ -237,7 +244,24 @@ export function ruleProblem(r: CustomRule, all: CustomRule[], i: number): Key | 
 		if (prev && prev.kind === r.kind && prev.value === v) return 'rules.custom.err.dup';
 	}
 	if (r.kind === 'cidr') return cidrProblem(v);
+	if (r.kind === 'udp') return cidrProblem(v) ?? sourceProblem(v);
 	return domainProblem(v);
+}
+
+/**
+ * Источник у правила udp — адрес локальной сети: частный IPv4, ULA или
+ * link-local. Публичный — почти наверняка адрес назначения не тем видом.
+ * Зеркало sourceProblem демона.
+ */
+function sourceProblem(v: string): Key | null {
+	const addr = v.slice(0, v.indexOf('/'));
+	const m = V4.exec(addr);
+	if (m) {
+		const [a = 0, b = 0] = m.slice(1).map(Number);
+		const local = a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254);
+		return local ? null : 'rules.custom.err.source';
+	}
+	return /^f[cd]/.test(addr) || /^fe[89ab]/.test(addr) ? null : 'rules.custom.err.source';
 }
 
 const V4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
@@ -385,7 +409,7 @@ export function Rulesets(p: RulesetsProps) {
 		applyRules(eff.rules.map((r, j) => (j === i ? { ...r, ...patch } : r)));
 	// Смена цели правила — целиком: группа от прежнего exit не должна
 	// пережить переключение на «в туннель».
-	const targetRule = (i: number, target: Target) =>
+	const targetRule = (i: number, target: RuleTarget) =>
 		applyRules(
 			eff.rules.map((r, j) => {
 				if (j !== i) return r;
@@ -531,11 +555,11 @@ export function Rulesets(p: RulesetsProps) {
 											}}
 										/>
 										<div class="seg">
-											{ACTIONS.map((a) => (
+											{RULE_ACTIONS.map((a) => (
 												<button
 													key={a}
 													type="button"
-													class="accent"
+													class={a === 'reject' ? 'block' : 'accent'}
 													aria-pressed={r.action === a}
 													disabled={off}
 													onClick={() => targetRule(i, { action: a })}
@@ -569,6 +593,7 @@ export function Rulesets(p: RulesetsProps) {
 											</div>
 										) : null}
 										{problems[i] ? <p class="hint bad">{t(problems[i] as Key, { n: MAX_RULES })}</p> : null}
+										{r.kind === 'udp' && !problems[i] ? <p class="hint">{t('rules.custom.udp.hint')}</p> : null}
 									</div>
 								))}
 							</div>
@@ -932,7 +957,7 @@ function ExitPick({
 	t,
 	onPick,
 }: {
-	value: Target | undefined;
+	value: RuleTarget | undefined;
 	groups: string[];
 	off: boolean;
 	t: T;

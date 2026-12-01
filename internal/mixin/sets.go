@@ -111,6 +111,10 @@ const (
 	// RuleCIDR — подсеть (IP-CIDR / IP-CIDR6), всегда с no-resolve: правило
 	// про адреса не должно заставлять mihomo резолвить каждый домен.
 	RuleCIDR RuleKind = "cidr"
+	// RuleUDP — весь UDP с устройства (ADR-0053): значение — подсеть
+	// источника, обычно адрес устройства /32. Ловит то, у чего нет домена:
+	// STUN, TURN и медиа WebRTC к голым адресам собеседников, QUIC, игры.
+	RuleUDP RuleKind = "udp"
 )
 
 // RuleAction — куда отправить совпавшее.
@@ -126,6 +130,10 @@ const (
 	// владельца, а не здесь: группы при склейке конкатенируются, и наша
 	// одноимённая уронила бы движок.
 	ActionExit RuleAction = "exit"
+	// ActionReject — отбросить (REJECT). Только у своих правил (ADR-0053):
+	// набор с блокировкой — другая история, и строку состояния наборов
+	// она бы поменяла.
+	ActionReject RuleAction = "reject"
 )
 
 // ExitGroupPrefix — приставка групп, годных в цели (ADR-0049).
@@ -232,6 +240,8 @@ const (
 	// directGroup — «мимо туннеля». Не константа Nikki, а имя встроенной
 	// политики mihomo, поэтому рядом с TunnelGroup, но не экспортируется.
 	directGroup = "DIRECT"
+	// rejectGroup — встроенная цель mihomo для ActionReject.
+	rejectGroup = "REJECT"
 
 	// headerMark — по нему файл опознаётся как наш. ПЕРВАЯ строка должна
 	// начинаться с него: комментарий в середине чужого файла ничего не
@@ -254,6 +264,7 @@ const (
 	customDomainPrefix = "  - 'DOMAIN,"
 	customCIDRPrefix   = "  - 'IP-CIDR,"
 	customCIDR6Prefix  = "  - 'IP-CIDR6,"
+	customUDPPrefix    = "  - 'AND,((NETWORK,UDP),(SRC-IP-CIDR,"
 )
 
 // RuleError — своё правило не принято.
@@ -320,6 +331,8 @@ func groupFor(a RuleAction, group string) string {
 		return TunnelGroup
 	case ActionExit:
 		return group
+	case ActionReject:
+		return rejectGroup
 	}
 	return directGroup
 }
@@ -354,7 +367,7 @@ func parseActionToken(tok string) (RuleAction, string, string) {
 // Общая для наборов и правил, и для PUT, и для файла.
 func targetProblem(a RuleAction, group string) string {
 	switch a {
-	case ActionTunnel, ActionDirect:
+	case ActionTunnel, ActionDirect, ActionReject:
 		if group != "" {
 			return fmt.Sprintf("направление %s не принимает группу %q — группа бывает только у exit", a, group)
 		}
@@ -369,7 +382,7 @@ func targetProblem(a RuleAction, group string) string {
 		}
 		return ""
 	}
-	return fmt.Sprintf("неизвестное действие %q — бывают tunnel, direct, exit", a)
+	return fmt.Sprintf("неизвестное действие %q — бывают tunnel, direct, exit, reject", a)
 }
 
 // ExitGroups — группы профиля, на которые ссылается выбор, без повторов и в
@@ -404,6 +417,10 @@ func ruleLine(r Rule) string {
 		return fmt.Sprintf("%s%s,%s'", customSuffixPrefix, r.Value, groupFor(r.Action, r.Group))
 	case RuleDomain:
 		return fmt.Sprintf("%s%s,%s'", customDomainPrefix, r.Value, groupFor(r.Action, r.Group))
+	case RuleUDP:
+		// SRC-IP-CIDR — про источник, адрес назначения ему не нужен, так что
+		// no-resolve тут не о чем: резолва правило и так не вызывает.
+		return fmt.Sprintf("%s%s)),%s'", customUDPPrefix, r.Value, groupFor(r.Action, r.Group))
 	default:
 		prefix := customCIDRPrefix
 		if p, err := netip.ParsePrefix(r.Value); err == nil && p.Addr().Is6() {
@@ -584,7 +601,8 @@ func Parse(b []byte) (Config, bool, error) {
 		case strings.HasPrefix(ln, ruleSiteLinePrefix):
 			rules++
 		case strings.HasPrefix(ln, customSuffixPrefix), strings.HasPrefix(ln, customDomainPrefix),
-			strings.HasPrefix(ln, customCIDRPrefix), strings.HasPrefix(ln, customCIDR6Prefix):
+			strings.HasPrefix(ln, customCIDRPrefix), strings.HasPrefix(ln, customCIDR6Prefix),
+			strings.HasPrefix(ln, customUDPPrefix):
 			custom++
 		case strings.HasPrefix(ln, autoFilterKey), strings.HasPrefix(ln, autoExcludeKey):
 			autoFilters++
@@ -843,9 +861,9 @@ func parseRules(val string) ([]Rule, error) {
 // принимается на входе, не должно приниматься и с диска.
 func ruleProblem(r Rule) string {
 	switch r.Kind {
-	case RuleSuffix, RuleDomain, RuleCIDR:
+	case RuleSuffix, RuleDomain, RuleCIDR, RuleUDP:
 	default:
-		return fmt.Sprintf("неизвестный вид %q — бывают suffix, domain, cidr", r.Kind)
+		return fmt.Sprintf("неизвестный вид %q — бывают suffix, domain, cidr, udp", r.Kind)
 	}
 	if reason := targetProblem(r.Action, r.Group); reason != "" {
 		return reason
@@ -856,8 +874,11 @@ func ruleProblem(r Rule) string {
 	if reason := commentProblem(r.Comment); reason != "" {
 		return reason
 	}
-	if r.Kind == RuleCIDR {
+	switch r.Kind {
+	case RuleCIDR:
 		return cidrProblem(r.Value)
+	case RuleUDP:
+		return sourceProblem(r.Value)
 	}
 	return domainProblem(r.Value)
 }
@@ -909,6 +930,21 @@ func cidrProblem(v string) string {
 	}
 	if p.String() != v {
 		return fmt.Sprintf("запись не каноническая — напишите %s", p)
+	}
+	return ""
+}
+
+// sourceProblem — подсеть источника у правила udp: каноническая, как у cidr,
+// и своя, локальная. Публичный адрес источником с LAN не бывает — это почти
+// наверняка адрес назначения, записанный не тем видом, и правило молча
+// ничего бы не поймало.
+func sourceProblem(v string) string {
+	if reason := cidrProblem(v); reason != "" {
+		return reason
+	}
+	a := netip.MustParsePrefix(v).Addr()
+	if !a.IsPrivate() && !a.IsLinkLocalUnicast() {
+		return "это не адрес устройства в локальной сети: у правила udp значение — источник (например 192.168.9.23/32); адрес назначения — вид cidr"
 	}
 	return ""
 }
@@ -1033,6 +1069,9 @@ func Validate(c Config, cat *geosite.Catalog, applied []Set) error {
 		seen[s.Name] = true
 		// Направление обязательно: groupFor("") молча дал бы DIRECT, и
 		// набор без направления уехал бы в файл мимо туннеля.
+		if s.Action == ActionReject {
+			return fmt.Errorf("rulesets: у набора %q направление reject — блокировка бывает только у своих правил", s.Name)
+		}
 		if s.Action != ActionTunnel && s.Action != ActionDirect && s.Action != ActionExit {
 			return fmt.Errorf("rulesets: у набора %q неизвестное направление %q — бывают tunnel, direct, exit", s.Name, s.Action)
 		}

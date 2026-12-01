@@ -445,6 +445,7 @@ button.row { cursor: pointer; }
    поэтому разметка вольна называть состояние своим именем. */
 .seg button[aria-pressed="true"],
 .seg button[aria-selected="true"] { background: #22282e; color: var(--fg); }
+.seg button[aria-pressed="true"].block { background: var(--bad); color: var(--bad-bg); }
 .seg button[aria-pressed="true"].accent,
 .seg button[aria-selected="true"].accent { background: var(--nikki); color: #fff; }
 .seg button:disabled { opacity: .45; }
@@ -791,6 +792,7 @@ button.row { cursor: pointer; }
 .chip .dir { font: 10px var(--mono); font-style: normal; color: var(--muted-2); }
 .chip .dir-tunnel { color: var(--link); }
 .chip .dir-exit, .orderlist .dir-exit { color: var(--nikki); }
+.chip .dir-reject, .orderlist .dir-reject { color: var(--bad); }
 
 /* Третья цель — группа-выход (ADR-0049) — списком внутри сегмента: та же
    высота и скругление, что у кнопок рядом, чтобы сегмент читался одним
@@ -881,6 +883,7 @@ button.row { cursor: pointer; }
 /* Стоит ВСЕГДА, даже пустая: так таблица под ней не прыгает в тот момент,
    когда адресат появляется. Новые не входят в общий порядок, пока владелец
    не согласится, — иначе строка переставляется под пальцем. */
+.w-udp { display: grid; gap: 8px; margin: 12px 0; }
 .w-fresh {
 	display: flex; align-items: center; gap: 10px; padding: 0 14px;
 	min-height: 46px; border-radius: var(--r);
@@ -1175,6 +1178,163 @@ button.row { cursor: pointer; }
 .f-net { color: var(--muted-2); text-transform: uppercase; font-size: 10.5px; }
 .f-cnt { color: var(--muted); }
 .f-err { color: var(--muted-2); overflow-wrap: anywhere; flex-basis: 100%; }
+
+/* ── детектор отказов: дорожки, таблица хопов, выбор (ADR-0054) ── */
+
+.f-view { margin-left: auto; padding: 3px; }
+.f-view button { min-height: 34px; padding: 0 12px; font-size: 12.5px; flex: none; }
+.f-hit { stroke: transparent !important; stroke-width: 12 !important; stroke-dasharray: none !important; opacity: 1 !important; cursor: pointer; }
+.f-edge, .f-node { cursor: pointer; }
+.f-edge.sel path:not(.f-hit) { stroke-width: 4; opacity: 1; }
+.f-node.sel rect { stroke: var(--fg); stroke-width: 2; }
+.f-rhead { background: none; border: 0; padding: 0; color: inherit; text-align: left; cursor: pointer; }
+.f-route.sel { border-color: var(--line-2); }
+
+/* Сетка дорожек: подпись | шина роутера | звено | хоп | звено | нода |
+   звено | выход | звено | шина интернета | ▶. Шаблон один на все строки —
+   столбцы совпадают, а строки без зазора складывают шины в вертикали. */
+.l-board {
+	--l-cols: 148px 4px minmax(18px, 1fr) minmax(0, 3fr) minmax(18px, 1fr) minmax(0, 3fr)
+		minmax(18px, 1fr) minmax(0, 3fr) minmax(18px, 1fr) 4px 46px;
+	border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--row-2);
+	padding: 4px 6px;
+}
+.l-lane {
+	display: grid; grid-template-columns: var(--l-cols); align-items: center;
+	min-height: 52px; column-gap: 0;
+}
+.l-lane + .l-lane:not(.l-head) { border-top: 1px solid var(--line); }
+.l-lane.sel { background: var(--row); }
+.l-head { min-height: 30px; font: 11px var(--sans); color: var(--muted-2); }
+.l-hrouter { grid-column: 1 / 3; text-align: right; padding-right: 8px; color: var(--fg-2); font-weight: 600; }
+.l-hcol { text-align: center; }
+.l-hnet { grid-column: 9 / 12; text-align: right; color: var(--fg-2); font-weight: 600; }
+.l-head .l-hcol, .l-head .l-hrouter, .l-head .l-hnet { grid-row: 1; }
+.l-bar { align-self: stretch; background: var(--muted-3); grid-row: 1; }
+.l-rbar { grid-column: 2 / 3; }
+.l-nbar { grid-column: 10 / 11; }
+.l-end { display: none; }
+.l-label {
+	grid-column: 1 / 2; grid-row: 1; display: flex; flex-direction: column; gap: 2px;
+	align-items: flex-end; text-align: right; padding: 6px 10px 6px 4px; min-width: 0;
+	background: none; border: 0; color: var(--fg); cursor: pointer;
+}
+.l-name { font: 600 13px var(--mono); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.l-verdict { font-size: 11px; line-height: 1.25; }
+.l-lane.bad .l-name { color: var(--bad-fg); }
+
+.l-seg {
+	grid-row: 1; position: relative; align-self: stretch; min-width: 18px;
+	background: none; border: 0; padding: 0; cursor: pointer;
+}
+.l-line {
+	position: absolute; left: 0; right: 0; top: 50%; height: 0;
+	border-top: 2px dashed var(--muted-3);
+}
+.l-seg.ok .l-line { border-top: 2.5px solid var(--ok); }
+.l-seg.fail .l-line { border-top: 3px solid var(--bad); }
+.l-seg.sel .l-line { box-shadow: 0 0 0 3px rgba(238, 241, 244, .18); }
+.l-ms {
+	position: absolute; left: 50%; top: calc(50% - 17px); transform: translateX(-50%);
+	font: 10px var(--mono); color: var(--muted-2); white-space: nowrap;
+}
+.l-badge {
+	position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+	min-width: 20px; height: 20px; padding: 0 5px; border-radius: 99px;
+	background: var(--bad); color: #2a0f0c; font: 700 10.5px/20px var(--mono);
+	border: 2px solid var(--row-2);
+}
+.l-st {
+	grid-row: 1; display: flex; flex-direction: column; justify-content: center; gap: 1px;
+	min-width: 0; min-height: 38px; padding: 3px 7px; margin: 0 2px;
+	background: var(--card); border: 1px solid var(--line-2); border-radius: 7px;
+	color: var(--fg); text-align: center; cursor: pointer;
+}
+.l-st.node { border-color: var(--nikki); }
+.l-st.sel { border-color: var(--fg); box-shadow: 0 0 0 1px var(--fg); }
+.l-main, .l-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.l-main { font: 600 12px var(--sans); }
+.l-sub { font: 10px var(--mono); color: var(--muted-2); }
+/* Подпись «напрямую» поверх звена роутер → нода: клик проходит к звену. */
+.l-via {
+	grid-row: 1; justify-self: center; z-index: 1; pointer-events: none;
+	padding: 1px 8px; border-radius: 99px; background: var(--row-2);
+	border: 1px dashed var(--muted-3); font: 11px var(--sans); color: var(--muted);
+}
+.l-via.ok { border: 1px solid var(--ok); color: var(--ok); }
+.l-via.fail { border: 1px solid var(--bad); color: var(--bad-fg); }
+.l-note {
+	grid-row: 1; font: 12px var(--sans); color: var(--warn); text-align: center;
+	border-top: 2px dashed var(--muted-3); padding-top: 4px; margin-top: 14px;
+}
+.l-go { grid-column: 11 / 12; grid-row: 1; display: flex; justify-content: flex-end; }
+.l-play { min-height: 32px; min-width: 36px; padding: 0 8px; font-size: 12px; }
+.l-details {
+	grid-column: 3 / 10; grid-row: 2; display: flex; flex-direction: column; gap: 8px;
+	padding: 4px 10px 12px;
+}
+
+.f-sel {
+	display: flex; flex-direction: column; gap: 8px; padding: 10px 14px;
+	background: var(--row); border: 1px solid var(--line-2); border-radius: var(--r-lg);
+}
+.f-selhead { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
+.f-seltitle { font: 600 13.5px var(--mono); overflow-wrap: anywhere; }
+.f-selstate { font: 12.5px var(--sans); color: var(--muted-2); }
+.f-selstate.ok { color: var(--ok); }
+.f-selstate.fail { color: var(--bad-fg); }
+.f-selx { margin-left: auto; background: none; border: 0; color: var(--muted); font-size: 18px; min-width: 32px; min-height: 32px; cursor: pointer; }
+.f-selbody { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+.f-selbody .mini { width: auto; padding: 0 16px; }
+.f-selwhen, .f-selwhy { font: 12.5px var(--sans); color: var(--muted); }
+.f-selhint { margin: 0; }
+
+.f-hops { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+/* Широкая таблица и дорожки не должны раздвигать карточку: прокрутка — внутри. */
+.fails > * { min-width: 0; }
+.f-htitle { margin: 0; font: 600 13.5px var(--sans); color: var(--fg-2); }
+.f-tscroll { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--r-lg); }
+.f-table { width: 100%; border-collapse: collapse; font: 12px var(--sans); }
+.f-table th, .f-table td { padding: 3px 8px; text-align: left; white-space: nowrap; }
+.f-table thead th { font: 11px var(--sans); color: var(--muted-2); font-weight: 400; padding-block: 6px; }
+.f-table tbody tr + tr { border-top: 1px solid var(--line); }
+.f-table tr.used { background: var(--row); }
+.f-table tr.sel { outline: 1px solid var(--line-2); outline-offset: -1px; }
+.f-table td.na { color: var(--muted-3); }
+.f-rowname, .f-cell {
+	background: none; border: 0; padding: 4px 2px; color: var(--fg); font: inherit;
+	display: inline-flex; gap: 6px; align-items: center; cursor: pointer; min-height: 30px;
+}
+.f-rowname { font-weight: 600; }
+.f-table tr.bad .f-rowname { color: var(--bad-fg); }
+.f-rowtag { font: 10px var(--mono); color: var(--muted-2); font-weight: 400; }
+.f-cell { color: var(--muted); font-family: var(--mono); }
+.f-cell.sel { outline: 1px solid var(--fg); border-radius: 6px; }
+.f-dot { width: 9px; height: 9px; border-radius: 50%; border: 1.5px dashed var(--muted-3); flex: none; }
+.f-cell.ok .f-dot { background: var(--ok); border: 0; }
+.f-cell.fail .f-dot { background: var(--bad); border: 0; }
+.f-cell.fail { color: var(--bad-fg); }
+.f-fold { align-self: flex-start; }
+
+/* Телефон: дорожка — цепочка с переносом, как путь маршрута; шины и
+   шапка столбцов уходят, «Роутер» и «Интернет» встают в начало и конец. */
+@media (max-width: 640px) {
+	.l-lane.l-head { display: none; }
+	.l-lane { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 0; padding: 8px 2px; }
+	.l-bar { display: none; }
+	.l-label { flex: 1 0 100%; align-items: flex-start; text-align: left; padding: 0 0 2px; order: -2; }
+	.l-go { position: absolute; top: 6px; right: 4px; }
+	.l-label { padding-right: 48px; }
+	.l-lane { position: relative; }
+	.l-end { display: inline; font: 600 11.5px var(--sans); color: var(--fg-2); }
+	.l-seg { align-self: center; width: 26px; min-width: 26px; height: 28px; flex: none; }
+	.l-ms { display: none; }
+	.l-via { padding: 0 6px; margin-right: 4px; }
+	.l-st { max-width: 46vw; }
+	.l-note { flex: 1 0 auto; margin: 0 6px; padding: 0; border: 0; }
+	.l-details { flex: 1 0 100%; padding: 4px 0 2px; }
+	.f-view { margin-left: 0; }
+}
 
 /* ── несколько подписок (ADR-0052) ── */
 

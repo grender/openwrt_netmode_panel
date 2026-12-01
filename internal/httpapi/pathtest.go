@@ -2,7 +2,9 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"sync"
 	"time"
@@ -94,15 +96,149 @@ type pathTask struct {
 	out            *pathProbe
 }
 
+// pathOnly — тело выборочной проверки (ADR-0054): что именно пробовать.
+// Зависимости демон добавляет сам — см. pathSelection.
+type pathOnly struct {
+	Hops   []string `json:"hops"`
+	Direct []string `json:"direct"`
+	Chains []struct {
+		Node string `json:"node"`
+		Hop  string `json:"hop"`
+	} `json:"chains"`
+	Exits []struct {
+		Node string `json:"node"`
+		Exit string `json:"exit"`
+	} `json:"exits"`
+}
+
+// pathSelection — что пробуется в этот раз. all — полная проверка, как
+// до ADR-0054; иначе — только перечисленное вместе с зависимостями.
+type pathSelection struct {
+	all    bool
+	hops   map[string]bool
+	direct map[string]bool
+	chains map[[2]string]bool // {нода, хоп}
+	exits  map[[2]string]bool // {нода, выход}
+}
+
+func (p *pathSelection) hop(h string) bool      { return p.all || p.hops[h] }
+func (p *pathSelection) dc(n string) bool       { return p.all || p.direct[n] }
+func (p *pathSelection) chain(n, h string) bool { return p.all || p.chains[[2]string{n, h}] }
+func (p *pathSelection) exit(n, x string) bool  { return p.all || p.exits[[2]string{n, x}] }
+
+// selectPaths проверяет выбор и дополняет его зависимостями:
+//
+//	цепочка (нода, хоп)  ⇒ хоп: через мёртвый хоп цепочку не пробуем (шаг 2);
+//	выход (нода, x)      ⇒ прямой путь до ноды, а при повторителе — его хоп
+//	                       и цепочка через него: путь до ноды для пробы
+//	                       выхода выбирается так же, как в полной проверке.
+//
+// Добавленное — пробы до VPS и хопа. До ISP-прокси — ровно столько
+// соединений, сколько выходов выбрано.
+func selectPaths(only *pathOnly, pool []string, tunnel string, nodes []exits.Node, follow map[string]string) (*pathSelection, string) {
+	if only == nil {
+		return &pathSelection{all: true}, ""
+	}
+	sel := &pathSelection{hops: map[string]bool{}, direct: map[string]bool{},
+		chains: map[[2]string]bool{}, exits: map[[2]string]bool{}}
+	inPool := map[string]bool{}
+	for _, h := range pool {
+		inPool[h] = true
+	}
+	byName := map[string]exits.Node{}
+	for _, n := range nodes {
+		byName[n.Name] = n
+	}
+	withDC := func(name string) (exits.Node, string) {
+		n, ok := byName[name]
+		if !ok {
+			return n, "Своей ноды «" + name + "» нет в экспортах."
+		}
+		if _, ok := n.Users[exits.MeasuredExit]; !ok {
+			return n, "У ноды «" + name + "» нет выхода dc: путь до неё мерить нечем."
+		}
+		return n, ""
+	}
+	addChain := func(node, hop string) {
+		sel.chains[[2]string{node, hop}] = true
+		sel.hops[hop] = true
+	}
+
+	for _, h := range only.Hops {
+		if !inPool[h] && h != tunnel {
+			return nil, "Сервера подписки «" + h + "» нет ни в пуле хопов, ни под туннелем."
+		}
+		sel.hops[h] = true
+	}
+	for _, name := range only.Direct {
+		if _, msg := withDC(name); msg != "" {
+			return nil, msg
+		}
+		sel.direct[name] = true
+	}
+	for _, c := range only.Chains {
+		if _, msg := withDC(c.Node); msg != "" {
+			return nil, msg
+		}
+		if !inPool[c.Hop] {
+			return nil, "Хопа «" + c.Hop + "» нет в пуле: цепочки через него нет."
+		}
+		addChain(c.Node, c.Hop)
+	}
+	for _, e := range only.Exits {
+		n, ok := byName[e.Node]
+		if !ok {
+			return nil, "Своей ноды «" + e.Node + "» нет в экспортах."
+		}
+		if e.Exit == exits.MeasuredExit {
+			return nil, "Выход dc — сама нода: его проверяет прямой путь (direct)."
+		}
+		if _, ok := n.Users[e.Exit]; !ok {
+			return nil, "У ноды «" + e.Node + "» нет выхода «" + e.Exit + "»."
+		}
+		sel.exits[[2]string{e.Node, e.Exit}] = true
+		if _, ok := n.Users[exits.MeasuredExit]; ok {
+			sel.direct[e.Node] = true
+			if h := follow[e.Node]; inPool[h] {
+				addChain(e.Node, h)
+			}
+		}
+	}
+	return sel, ""
+}
+
+// readPathOnly — выбор из тела. Пустое тело, «{}» и тело без only — полная
+// проверка: так панель звала этот вызов до ADR-0054.
+func readPathOnly(r *http.Request) (*pathOnly, error) {
+	var in struct {
+		Only *pathOnly `json:"only"`
+	}
+	if r.Body == nil {
+		return nil, nil
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return in.Only, nil
+}
+
 // handlePathTest — POST /api/nikki/pathtest.
 //
 // Синхронно и без джоба, как handleNikkiTest, и по той же причине: ничего
 // не меняет, повтор безвреден, цена — время. Запускается только нажатием:
 // проба resi — новое соединение через ISP-прокси, который отказывает на
-// частых соединениях.
+// частых соединениях. С телом {"only": …} — выборочно (ADR-0054).
 func (s *Server) handlePathTest(w http.ResponseWriter, r *http.Request) {
 	if s.nikki == nil {
 		writeErr(w, http.StatusServiceUnavailable, "nikki_unavailable", "Клиент Nikki не настроен")
+		return
+	}
+	only, err := readPathOnly(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", "Тело запроса не разбирается как JSON")
 		return
 	}
 	cfg, _, herr := s.readMixin()
@@ -124,6 +260,14 @@ func (s *Server) handlePathTest(w http.ResponseWriter, r *http.Request) {
 	// и без своих нод, а что с экспортами — показывает экран пула.
 	nodes, _ := exits.Load(s.cfg.ExitsDir)
 	follow := s.followNow(r.Context(), cfg)
+	pool := cfg.Hops.Pool
+	tn := tunnelNode(all)
+
+	sel, msg := selectPaths(only, pool, tn, nodes, follow)
+	if msg != "" {
+		writeErr(w, http.StatusBadRequest, "bad_target", msg)
+		return
+	}
 
 	start := time.Now()
 	// step — шаг проверки со своим бюджетом: не успевшие пробы шага —
@@ -143,30 +287,23 @@ func (s *Server) handlePathTest(w http.ResponseWriter, r *http.Request) {
 	//
 	// Прямые пробы нод — первыми в очереди: их мало, и от них зависит,
 	// каким путём пробовать выходы.
-	pool := cfg.Hops.Pool
 	hops := make([]pathHop, 0, len(pool)+1)
 	inPool := map[string]bool{}
 	for _, h := range pool {
 		inPool[h] = true
-		hops = append(hops, pathHop{Name: h, Pool: true})
-	}
-	if tn := tunnelNode(all); tn != "" {
-		if inPool[tn] {
-			for i := range hops {
-				if hops[i].Name == tn {
-					hops[i].Tunnel = true
-				}
-			}
-		} else {
-			hops = append(hops, pathHop{Name: tn, Tunnel: true})
+		if sel.hop(h) {
+			hops = append(hops, pathHop{Name: h, Pool: true, Tunnel: h == tn})
 		}
+	}
+	if tn != "" && !inPool[tn] && sel.hop(tn) {
+		hops = append(hops, pathHop{Name: tn, Tunnel: true})
 	}
 
 	res := make([]pathNode, len(nodes))
 	var tasks []pathTask
 	for i, n := range nodes {
 		res[i] = pathNode{Name: n.Name, Chains: []pathChain{}, Exits: []pathExit{}}
-		if _, ok := n.Users[exits.MeasuredExit]; !ok {
+		if _, ok := n.Users[exits.MeasuredExit]; !ok || !sel.dc(n.Name) {
 			continue
 		}
 		res[i].Direct = &pathProbe{}
@@ -188,18 +325,23 @@ func (s *Server) handlePathTest(w http.ResponseWriter, r *http.Request) {
 	}
 	tasks = tasks[:0]
 	for i, n := range nodes {
-		if res[i].Direct == nil {
+		if _, ok := n.Users[exits.MeasuredExit]; !ok {
 			continue
 		}
 		base := n.Name + "-" + exits.MeasuredExit
-		res[i].Chains = make([]pathChain, len(pool))
-		for j, h := range pool {
-			res[i].Chains[j].Hop = h
-			if !hopOK[h] {
-				res[i].Chains[j].State = "skipped"
+		for _, h := range pool {
+			if !sel.chain(n.Name, h) {
 				continue
 			}
-			tasks = append(tasks, task(base+exits.ChainSep+h, 0, &res[i].Chains[j].pathProbe))
+			res[i].Chains = append(res[i].Chains, pathChain{Hop: h})
+		}
+		for j := range res[i].Chains {
+			c := &res[i].Chains[j]
+			if !hopOK[c.Hop] {
+				c.State = "skipped"
+				continue
+			}
+			tasks = append(tasks, task(base+exits.ChainSep+c.Hop, 0, &c.pathProbe))
 		}
 	}
 	step(pathChainsBudget, tasks)
@@ -213,7 +355,7 @@ func (s *Server) handlePathTest(w http.ResponseWriter, r *http.Request) {
 	tasks = tasks[:0]
 	for i, n := range nodes {
 		for _, ex := range n.Exits() {
-			if ex == exits.MeasuredExit {
+			if ex == exits.MeasuredExit || !sel.exit(n.Name, ex) {
 				continue
 			}
 			res[i].Exits = append(res[i].Exits, pathExit{Exit: ex, Via: "direct"})
@@ -232,13 +374,33 @@ func (s *Server) handlePathTest(w http.ResponseWriter, r *http.Request) {
 	}
 	step(pathExitsBudget, tasks)
 
+	// Выборочно — только ноды, у которых что-то пробовали: отсутствие ноды
+	// в ответе значит «не трогали», а не «пропала».
+	if !sel.all {
+		kept := res[:0]
+		for _, n := range res {
+			if n.Direct != nil || len(n.Chains) > 0 || len(n.Exits) > 0 {
+				kept = append(kept, n)
+			}
+		}
+		res = kept
+	}
+
 	elapsed := int(time.Since(start) / time.Millisecond)
-	s.logf("nikki: проверка путей — серверов подписки %d, своих нод %d, %d мс", len(hops), len(res), elapsed)
-	writeJSON(w, http.StatusOK, map[string]any{
+	how := ""
+	if !sel.all {
+		how = " (выборочно)"
+	}
+	s.logf("nikki: проверка путей%s — серверов подписки %d, своих нод %d, %d мс", how, len(hops), len(res), elapsed)
+	body := map[string]any{
 		"hops":       hops,
 		"nodes":      res,
 		"elapsed_ms": elapsed,
-	})
+	}
+	if !sel.all {
+		body["partial"] = true
+	}
+	writeJSON(w, http.StatusOK, body)
 }
 
 // chainOK — ответила ли цепочка dc через этот хоп.

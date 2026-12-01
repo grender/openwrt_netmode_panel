@@ -1,0 +1,22 @@
+# netmoded: файл пишет панель (раздел «Узлы Nikki» → «Что в туннель · наборы»).
+# Не правьте руками — при следующем применении он переписывается целиком.
+# netmoded-rulesets: policy=direct download=direct sets=youtube>tunnel rules=cidr:79.127.159.187/32>direct|ZeroTier+root;udp:192.168.9.237/32>@EXIT-KZ-DC|WebRTC+laptop;udp:192.168.9.50/32>reject;udp:fd36:b875:de66::50/128>tunnel;suffix:x.com>reject
+rule-providers:
+  nm-geosite-youtube:
+    type: http
+    behavior: domain
+    format: mrs
+    url: https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/youtube.mrs
+    path: ./rules/nm-geosite-youtube.mrs
+    interval: 86400
+nikki-rules:
+  # ZeroTier root
+  - 'IP-CIDR,79.127.159.187/32,DIRECT,no-resolve'
+  # WebRTC laptop
+  - 'AND,((NETWORK,UDP),(SRC-IP-CIDR,192.168.9.237/32)),EXIT-KZ-DC'
+  - 'AND,((NETWORK,UDP),(SRC-IP-CIDR,192.168.9.50/32)),REJECT'
+  - 'AND,((NETWORK,UDP),(SRC-IP-CIDR,fd36:b875:de66::50/128)),BYPASS'
+  - 'DOMAIN-SUFFIX,x.com,REJECT'
+  - 'RULE-SET,nm-geosite-youtube,BYPASS'
+  - 'GEOIP,PRIVATE,DIRECT,no-resolve'
+  - 'MATCH,DIRECT'

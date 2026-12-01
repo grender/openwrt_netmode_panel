@@ -8,6 +8,7 @@ import type {
 	RulesetsResponse,
 	WatchTarget,
 } from '../api/types';
+import type { ProbeRef } from './pathtest';
 
 /**
  * Карта путей для экрана «Детектор отказов» (ADR-0051).
@@ -36,6 +37,8 @@ export interface GNode {
 	label: string;
 	/** Вторая строка: роль узла. Ключ словаря или готовый текст — решает экран. */
 	role: 'client' | 'router' | 'hop' | 'tunnel' | 'hop+tunnel' | 'node' | 'isp' | 'vps' | 'subip' | 'home' | 'net';
+	/** Что пробовать по «Проверить узел» (ADR-0054). Пусто — проверять нечего. */
+	probes: ProbeRef[];
 }
 
 export interface GEdge {
@@ -48,6 +51,30 @@ export interface GEdge {
 	used: boolean;
 	/** Отказавших запросов устройства, приписанных этому звену. */
 	fails: number;
+	/** Какой пробой мерится звено; null — с роутера не мерится. */
+	probe: ProbeRef | null;
+}
+
+/** Строка таблицы хопов (ADR-0054): путь до своих нод через этот хоп. */
+export interface HopRow {
+	id: string;
+	/** direct — «напрямую, без хопа»; tunnel — узел туннеля вне пула. */
+	kind: 'direct' | 'hop' | 'tunnel';
+	name: string;
+	/** Роутер → хоп; у «напрямую» — нет. */
+	up: GEdge | null;
+	/** По столбцу на свою ноду: хоп → нода (у «напрямую» — роутер → нода). */
+	cells: (GEdge | null)[];
+	/** Через этот хоп сейчас идёт какой-то маршрут. */
+	used: boolean;
+	failed: boolean;
+	probes: ProbeRef[];
+}
+
+export interface HopTable {
+	/** Свои ноды — столбцы. */
+	nodes: string[];
+	rows: HopRow[];
 }
 
 export interface Route {
@@ -75,6 +102,7 @@ export interface RouteMap {
 	routes: Route[];
 	/** Замер звеньев был — иначе рёбра серые не потому, что всё плохо. */
 	tested: boolean;
+	hopTable: HopTable;
 }
 
 export interface MapInput {
@@ -126,24 +154,32 @@ export function buildRouteMap(inp: MapInput): RouteMap {
 	const follow = hopsInfo?.follow ?? {};
 	const tunnelNow = tunnelNodeOf(inp.proxies);
 
-	const edge = (from: string, to: string, state: LinkState, ms: number | null = null): GEdge => {
+	const edge = (
+		from: string,
+		to: string,
+		state: LinkState,
+		ms: number | null = null,
+		probe: ProbeRef | null = null,
+	): GEdge => {
 		const id = edgeID(from, to);
 		let e = edges.get(id);
 		if (!e) {
-			e = { id, from, to, state, ms, used: false, fails: 0 };
+			e = { id, from, to, state, ms, used: false, fails: 0, probe };
 			edges.set(id, e);
 		}
 		return e;
 	};
 
 	// ── клиент и роутер ──
-	nodes.push({ id: ROUTER, col: 'router', label: '', role: 'router' });
+	nodes.push({ id: ROUTER, col: 'router', label: '', role: 'router', probes: [] });
 	if (inp.client) {
-		nodes.push({ id: 'client', col: 'client', label: inp.client.label, role: 'client' });
+		nodes.push({ id: 'client', col: 'client', label: inp.client.label, role: 'client', probes: [] });
 		// Устройство видно наблюдателю — значит, до роутера оно дошло.
 		edge('client', ROUTER, 'ok').used = true;
 	}
-	nodes.push({ id: NET, col: 'net', label: '', role: 'net' });
+	nodes.push({ id: NET, col: 'net', label: '', role: 'net', probes: [] });
+	// Ноды, до которых меряется путь: у ноды без dc мерить нечем.
+	const measured = exitNodes.filter((n) => n.exits.includes(MEASURED_EXIT)).map((n) => n.name);
 
 	// ── серверы подписки: хопы пула и узел туннеля ──
 	// Узел туннеля — первым: его путь идёт по верхнему краю схемы, мимо своих нод.
@@ -153,17 +189,26 @@ export function buildRouteMap(inp: MapInput): RouteMap {
 	for (const name of subs) {
 		const isHop = pool.includes(name);
 		const isTun = name === tunnelNow;
-		nodes.push({ id: subID(name), col: 'sub', label: name, role: isHop && isTun ? 'hop+tunnel' : isHop ? 'hop' : 'tunnel' });
+		const hopProbe: ProbeRef = { k: 'hop', hop: name };
+		nodes.push({
+			id: subID(name),
+			col: 'sub',
+			label: name,
+			role: isHop && isTun ? 'hop+tunnel' : isHop ? 'hop' : 'tunnel',
+			// Хоп целиком: он сам и цепочки через него до каждой своей ноды.
+			probes: [hopProbe, ...(isHop ? measured.map((node): ProbeRef => ({ k: 'chain', node, hop: name })) : [])],
+		});
 		const probe = test?.hops.find((h) => h.name === name);
 		const pm = passive.get(name);
 		// До замера — то, что движок намерил сам (health-check провайдера).
 		const st: LinkState = probe ? stateOf(probe) : pm ? (pm.alive ? 'ok' : 'fail') : 'unknown';
 		const ms = probe ? probe.delay_ms : (pm?.delay_ms ?? null);
 		subState.set(name, st);
-		edge(ROUTER, subID(name), st, ms);
+		edge(ROUTER, subID(name), st, ms, hopProbe);
 		if (isTun) {
-			nodes.push({ id: TUNEXIT, col: 'exit', label: name, role: 'subip' });
-			edge(subID(name), TUNEXIT, st === 'ok' ? 'ok' : 'unknown');
+			nodes.push({ id: TUNEXIT, col: 'exit', label: name, role: 'subip', probes: [hopProbe] });
+			// Выход туннеля — сам сервер: дошли до него — вышли с его IP.
+			edge(subID(name), TUNEXIT, st === 'ok' ? 'ok' : 'unknown', null, hopProbe);
 			edge(TUNEXIT, NET, st === 'ok' ? 'ok' : 'unknown');
 		}
 	}
@@ -171,10 +216,21 @@ export function buildRouteMap(inp: MapInput): RouteMap {
 	// ── свои ноды и их выходы ──
 	for (const n of exitNodes) {
 		const res = test?.nodes.find((x) => x.name === n.name);
-		nodes.push({ id: nodeID(n.name), col: 'node', label: n.name, role: 'node' });
+		const hasDC = n.exits.includes(MEASURED_EXIT);
+		const directProbe: ProbeRef | null = hasDC ? { k: 'direct', node: n.name } : null;
+		nodes.push({
+			id: nodeID(n.name),
+			col: 'node',
+			label: n.name,
+			role: 'node',
+			// Нода целиком — все пути до неё: напрямую и через каждый хоп.
+			probes: directProbe
+				? [directProbe, ...pool.map((hop): ProbeRef => ({ k: 'chain', node: n.name, hop }))]
+				: [],
+		});
 
 		const direct = stateOf(res?.direct);
-		edge(ROUTER, nodeID(n.name), direct, res?.direct?.delay_ms ?? null);
+		edge(ROUTER, nodeID(n.name), direct, res?.direct?.delay_ms ?? null, directProbe);
 
 		let reachable = direct === 'ok';
 		for (const h of pool) {
@@ -184,12 +240,14 @@ export function buildRouteMap(inp: MapInput): RouteMap {
 			let st = stateOf(c);
 			if (st === 'fail' && subState.get(h) !== 'ok') st = 'unknown';
 			if (st === 'ok') reachable = true;
-			edge(subID(h), nodeID(n.name), st, c?.delay_ms ?? null);
+			edge(subID(h), nodeID(n.name), st, c?.delay_ms ?? null, hasDC ? { k: 'chain', node: n.name, hop: h } : null);
 		}
 
 		for (const ex of n.exits) {
 			const id = exitID(n.name, ex);
-			nodes.push({ id, col: 'exit', label: n.name, role: ex === MEASURED_EXIT ? 'vps' : 'isp' });
+			// Выход dc — сама нода: его мерит прямой путь.
+			const exProbe: ProbeRef | null = ex === MEASURED_EXIT ? directProbe : { k: 'exit', node: n.name, exit: ex };
+			nodes.push({ id, col: 'exit', label: n.name, role: ex === MEASURED_EXIT ? 'vps' : 'isp', probes: exProbe ? [exProbe] : [] });
 			let st: LinkState = 'unknown';
 			let ms: number | null = null;
 			if (ex === MEASURED_EXIT) {
@@ -203,13 +261,13 @@ export function buildRouteMap(inp: MapInput): RouteMap {
 				// неизвестно ничего.
 				if (st === 'fail' && !reachable) st = 'unknown';
 			}
-			edge(nodeID(n.name), id, st, ms);
+			edge(nodeID(n.name), id, st, ms, exProbe);
 			edge(id, NET, st === 'ok' ? 'ok' : 'unknown');
 		}
 	}
 
 	// ── напрямую, с домашнего IP ──
-	nodes.push({ id: HOME, col: 'exit', label: '', role: 'home' });
+	nodes.push({ id: HOME, col: 'exit', label: '', role: 'home', probes: [] });
 	edge(ROUTER, HOME, 'unknown');
 	edge(HOME, NET, 'unknown');
 
@@ -307,7 +365,26 @@ export function buildRouteMap(inp: MapInput): RouteMap {
 		}
 	}
 
-	return { nodes, edges: [...edges.values()], routes, tested: !!test };
+	// ── таблица хопов: запасные пути, которые раньше были сеткой рёбер ──
+	const cols = exitNodes.map((n) => n.name);
+	const rowOf = (id: string, kind: HopRow['kind'], name: string, up: GEdge | null, cells: (GEdge | null)[], probes: ProbeRef[]): HopRow => {
+		const all = [up, ...cells].filter((e): e is GEdge => !!e);
+		return { id, kind, name, up, cells, used: all.some((e) => e.used), failed: all.some((e) => e.state === 'fail'), probes };
+	};
+	const rows: HopRow[] = [];
+	if (cols.length > 0) {
+		const cells = cols.map((c) => edges.get(edgeID(ROUTER, nodeID(c))) ?? null);
+		rows.push(rowOf('direct', 'direct', '', null, cells, cells.flatMap((e) => (e?.probe ? [e.probe] : []))));
+	}
+	for (const name of subs) {
+		const isHop = pool.includes(name);
+		const up = edges.get(edgeID(ROUTER, subID(name))) ?? null;
+		const cells = cols.map((c) => (isHop ? (edges.get(edgeID(subID(name), nodeID(c))) ?? null) : null));
+		const sub = nodes.find((x) => x.id === subID(name));
+		rows.push(rowOf(subID(name), isHop ? 'hop' : 'tunnel', name, up, cells, sub?.probes ?? []));
+	}
+
+	return { nodes, edges: [...edges.values()], routes, tested: !!test, hopTable: { nodes: cols, rows } };
 }
 
 /** Верхняя группа выхода: не «…-DIRECT» и не «…-HOP» при живой родительской. */

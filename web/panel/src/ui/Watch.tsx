@@ -17,7 +17,7 @@ import type { Side } from '../state/side';
 import { jobOn } from '../state/job';
 import type { Lock } from '../state/lock';
 import { Confirm, Skel, Spin } from './bits';
-import { draftOf, MAX_COMMENT, MAX_RULES, plural, policyWith, ruleProblem } from './Rulesets';
+import { draftOf, MAX_COMMENT, MAX_RULES, plural, policyWith, ruleProblem, targetLabel } from './Rulesets';
 
 /**
  * Наблюдатель трафика устройства — третий экран панели (ADR-0043).
@@ -50,7 +50,8 @@ const PORT_SIG: Record<string, string> = {
 	'5223/tcp': 'APNs',
 	'5222/tcp': 'XMPP',
 	'5228/tcp': 'XMPP',
-	'3478/udp': 'STUN',
+	'3478/udp': 'STUN/TURN',
+	'5349/udp': 'TURN',
 	'19302/udp': 'STUN',
 	'51820/udp': 'WireGuard',
 	'123/udp': 'NTP',
@@ -137,6 +138,8 @@ export function coveredBy(
 	const tok = (r: CustomRule) => `${r.kind}:${r.value}`;
 	const live = new Set(applied.map(tok));
 	for (const r of rules) {
+		// udp сопоставляет источник (устройство), а не адресата (ADR-0053).
+		if (r.kind === 'udp') continue;
 		const hit =
 			r.kind === 'cidr'
 				? isIP && inCIDR(name, r.value)
@@ -536,6 +539,8 @@ export function Watch(p: WatchProps) {
 				{t('watch.count', { n: shown, m: total })}
 				{q ? ` · ${t('watch.count.find', { q: query })}` : ''}
 			</p>
+
+			{ip ? <DeviceUDP ip={ip} eff={eff} setDraft={p.setDraft} t={t} /> : null}
 
 			{pendingRules.length > 0 ? (
 				<DraftBar
@@ -991,6 +996,36 @@ function RuleForm(p: RowProps & { cov: Covered | null }) {
 	);
 }
 
+// ─── весь UDP устройства (ADR-0053) ───
+
+/**
+ * WebRTC идёт к голым адресам собеседников — доменом его не поймать, только
+ * по источнику. Кнопка кладёт в черновик правило udp на адрес устройства
+ * с целью «туннель»: домашний IP прячется, а звонки не ломаются. Цель
+ * меняется на вкладке правил.
+ */
+function DeviceUDP({ ip, eff, setDraft, t }: { ip: string; eff: RulesDraft; setDraft: (d: RulesDraft) => void; t: T }) {
+	const value = `${ip}/32`;
+	const have = eff.rules.find((r) => r.kind === 'udp' && r.value === value);
+	if (have) {
+		return <p class="hint" data-part="watch-udp">{t('watch.udp.have', { r: targetLabel(have, t) })}</p>;
+	}
+	const add = () =>
+		setDraft({
+			...eff,
+			policy: policyWith(eff.policy, true),
+			rules: [...eff.rules, { kind: 'udp', value, action: 'tunnel', comment: 'WebRTC' }],
+		});
+	return (
+		<div class="w-udp" data-part="watch-udp">
+			<p class="hint">{t('watch.udp.text')}</p>
+			<button type="button" class="wide" onClick={add}>
+				{t('watch.udp.add', { ip })}
+			</button>
+		</div>
+	);
+}
+
 // ─── полоса черновика ───
 
 function DraftBar({
@@ -1075,5 +1110,6 @@ function DraftBar({
 function toWhere(r: CustomRule, t: T, act: boolean): string {
 	if (r.action === 'exit') return t('watch.to.exit', { g: r.group ?? '' });
 	if (r.action === 'tunnel') return t(act ? 'watch.to.tunnel.act' : 'watch.to.tunnel');
+	if (r.action === 'reject') return t('rules.dir.reject');
 	return t(act ? 'watch.to.direct.act' : 'watch.to.direct');
 }
